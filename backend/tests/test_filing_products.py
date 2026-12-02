@@ -1,0 +1,421 @@
+import json
+import unittest
+from dataclasses import replace
+from unittest.mock import patch
+
+from data.edgar import CompanyFiling
+from data.filing_text import PASSAGE_CHARS, FilingPassage, business_passages
+from local_model import LocalModelResponseError
+from workflows import filing_products
+
+
+FILING = CompanyFiling(
+    cik="0000000001",
+    accession_number="0000000001-26-000001",
+    form="10-K",
+    filing_date="2026-02-01",
+    report_date="2025-12-31",
+    primary_document="filing.htm",
+    source_url="https://www.sec.gov/Archives/edgar/data/1/000000000126000001/filing.htm",
+)
+
+
+def product(name, passage_id, first_sentence=1, last_sentence=None, **details):
+    return {
+        "name": name,
+        "description": f"Opis {name}.",
+        "kind": "product",
+        "passage_id": passage_id,
+        "first_sentence": first_sentence,
+        "last_sentence": first_sentence if last_sentence is None else last_sentence,
+        **details,
+    }
+
+
+def positioned_line(text, top, left=72, weight="normal"):
+    return (
+        f'<div style="line-height:7.56pt;position:absolute;top:{top}pt;width:612pt">'
+        f'<font style="font-weight:{weight};left:{left}pt">{text}</font></div>'
+    )
+
+
+class BusinessPassagesTests(unittest.TestCase):
+    def test_extracts_body_subsections_and_skips_navigation_and_hidden_text(self):
+        document = b"""
+            <table><tr><td>Item 1.</td><td>Business</td><td>1</td></tr>
+                   <tr><td>Item 1A.</td><td>Risk Factors</td></tr></table>
+            <h2>Item 1. Business</h2>
+            <div><span style="font-weight: 700">Product Families</span></div>
+            <p>We offer <span>AlphaSuite</span> for businesses.</p>
+            <p hidden>We offer HiddenSuite.</p>
+            <a href="#toc"><div>Table of Contents</div></a>
+            <h3>Customer Services</h3>
+            <p>We provide BravoCare for businesses.</p>
+            <div>Item 1A. Risk Factors</div>
+            <p>We sell OutsideSuite.</p>
+        """
+        self.assertEqual(
+            [(passage.section, passage.text) for passage in business_passages(document, "10-K")],
+            [
+                ("Product Families", "We offer AlphaSuite for businesses."),
+                ("Customer Services", "We provide BravoCare for businesses."),
+            ],
+        )
+
+    def test_preserves_words_of_a_long_paragraph(self):
+        words = [f"referenceword{i:04d}" for i in range(240)]
+        document = f"<h2>Item 1. Business</h2><p>{' '.join(words)}</p><h2>Item 1A. Risk Factors</h2>"
+        passages = business_passages(document.encode(), "10-K")
+        self.assertGreater(len(passages), 1)
+        self.assertEqual(" ".join(passage.text for passage in passages).split(), words)
+        self.assertTrue(all(len(passage.text) <= PASSAGE_CHARS for passage in passages))
+
+    def test_picks_passages_from_both_offer_subsections(self):
+        repeated = "<p>We sell AlphaSuite. " + "Our products cover many requirements. " * 30 + "</p>"
+        document = (
+            "<h2>Item 4. Information on the Company</h2>"
+            f"<h3>Main Products</h3>{repeated * 15}"
+            "<h3>Field Services</h3><p>BravoCare handles equipment maintenance.</p>"
+            "<h2>Item 4A. Unresolved Staff Comments</h2>"
+        )
+        passages = business_passages(document.encode(), "20-F")
+        self.assertEqual(len(passages), 12)
+        self.assertIn("Field Services", {passage.section for passage in passages[:4]})
+        self.assertEqual(len({passage.id for passage in passages}), len(passages))
+
+    def test_reads_business_section_of_a_prospectus(self):
+        document = b"""
+            <div>Our Business</div><h3>Services</h3><p>We provide AlphaCare.</p>
+            <div>Management</div><p>Executive biographies.</p>
+        """
+        passages = business_passages(document, "S-1")
+        self.assertEqual([passage.text for passage in passages], ["We provide AlphaCare."])
+
+    def test_reserves_passages_for_markets_listed_in_the_filing(self):
+        distractors = "".join(
+            f"<h3>Technology Topic {index}</h3><p>We launched and sell TechSuite for teams.</p>"
+            for index in range(20)
+        )
+        document = f"""
+            <h2>Item 1. Business</h2>
+            <h3>Our Markets</h3><p>Our two markets are Data Center and Gaming.</p>
+            <h4>Data Center</h4><p>Blackwell Ultra accelerates compute-intensive tasks.</p>
+            <h4>Gaming</h4><p>GeForce RTX 50 Series supports desktop and notebook PCs.</p>
+            {distractors}
+            <h2>Item 1A. Risk Factors</h2>
+        """.encode()
+        passages = business_passages(document, "10-K")
+
+        self.assertEqual({passage.section for passage in passages if passage.business_line}, {"Data Center", "Gaming"})
+        self.assertEqual(len(passages), 12)
+
+    def test_joins_positioned_lines_without_merging_other_columns_or_paragraphs(self):
+        lines = [
+            positioned_line("Product Families", 100, weight="bold"),
+            positioned_line("•AlphaSuite. Our platform supports long-", 121, left=90),
+            positioned_line("running data jobs.", 132.4, left=108),
+            positioned_line("Unrelated column.", 143.8, left=420),
+            positioned_line("The next paragraph starts here.", 164.2),
+        ]
+        document = f"<h2>Business</h2><div>{''.join(lines)}</div><h2>Management</h2>".encode()
+        passages = business_passages(document, "424B4")
+        self.assertEqual(passages[0].listed_products, ("AlphaSuite",))
+        self.assertEqual(passages[0].sentences, (
+            "•AlphaSuite. Our platform supports long-running data jobs.",
+            "Unrelated column.",
+            "The next paragraph starts here.",
+        ))
+
+
+class FilingProductsTests(unittest.TestCase):
+    def setUp(self):
+        filing_products._read_products.cache_clear()
+        self.addCleanup(filing_products._read_products.cache_clear)
+
+    def test_batches_candidates_and_keeps_only_products_approved_by_verifier(self):
+        document = b"""
+            <h2>Item 1. Business</h2>
+            <h3>Cloud Services</h3><p>We offer AlphaSuite to enterprise customers.</p>
+            <h3>Data Products</h3><p>We sell Alpha-Suite as a hosted service.</p>
+            <h3>Support Services</h3><p>We provide DeltaCare technical support.</p>
+            <h3>Facilities</h3><p>The company introduced OfficePark as the name of its new office.</p>
+            <h3>Competition</h3><p>Our competitor sells RivalSuite to enterprises.</p>
+            <h3>Roadmap</h3><p>We plan to launch FutureSuite next year.</p>
+            <h2>Item 1A. Risk Factors</h2>
+        """
+        examples = [
+            ("AlphaSuite", "We offer AlphaSuite to enterprise customers."),
+            ("Alpha-Suite", "We sell Alpha-Suite as a hosted service."),
+            ("DeltaCare", "We provide DeltaCare technical support."),
+            ("RivalSuite", "Our competitor sells RivalSuite to enterprises."),
+            ("FutureSuite", "We plan to launch FutureSuite next year."),
+        ]
+
+        def response(messages, schema):
+            context = json.loads(messages[1]["content"])
+            if schema == filing_products.PRODUCT_SCHEMA:
+                self.assertLessEqual(len(context["passages"]), filing_products.BATCH_SIZE)
+                candidates = [
+                    product(name, passage["id"], int(number))
+                    for passage in context["passages"]
+                    for number, sentence in passage["sentences"].items()
+                    for name, quote in examples
+                    if quote == sentence
+                ]
+                return "test", json.dumps({"products": candidates[:3]})
+            ids = schema["properties"]["product_ids"]["items"]["enum"]
+            self.assertEqual(ids, [item["id"] for item in context["candidates"]])
+            self.assertEqual({item["name"] for item in context["candidates"]}, {name for name, _ in examples})
+            approved = [item["id"] for item in context["candidates"] if item["name"] in {"AlphaSuite", "DeltaCare"}]
+            return "test", json.dumps({"product_ids": approved + approved[:1]})
+
+        with (
+            patch.object(filing_products, "fetch_filing_document", return_value=document),
+            patch.object(filing_products, "generate_json", side_effect=response) as model,
+        ):
+            result = filing_products._read_products(FILING)
+
+        self.assertEqual(model.call_count, 3)
+        self.assertEqual([item.name for item in result], ["AlphaSuite", "DeltaCare"])
+        self.assertEqual(len({item.source_id for item in result}), 2)
+        self.assertEqual(result[0].section, "Cloud Services")
+        self.assertEqual(result[1].source_quote, examples[2][1])
+
+    def test_rejects_a_product_name_absent_from_the_cited_sentences(self):
+        document = b"""
+            <h2>Item 1. Business</h2>
+            <h3>Cloud Services</h3><p>We offer AlphaSuite to enterprises.</p>
+            <h3>Support Services</h3><p>We provide DeltaCare technical support.</p>
+        """
+        content = json.dumps({"products": [product("DeltaCare", "p1")]})
+        with (
+            patch.object(filing_products, "fetch_filing_document", return_value=document),
+            patch.object(filing_products, "generate_json", return_value=("test", content)) as model,
+            self.assertRaisesRegex(LocalModelResponseError, "no verifiable quotes"),
+        ):
+            filing_products._read_products(FILING)
+        self.assertEqual(model.call_count, 1)
+
+    def test_rejects_a_quote_that_includes_an_incomplete_sentence(self):
+        document = b"""
+            <h2>Item 1. Business</h2>
+            <p>We offer AlphaSuite for teams. The latest edition is available through</p>
+        """
+        content = json.dumps({"products": [product("AlphaSuite", "p1", last_sentence=2)]})
+        with (
+            patch.object(filing_products, "fetch_filing_document", return_value=document),
+            patch.object(filing_products, "generate_json", return_value=("test", content)) as model,
+            self.assertRaisesRegex(LocalModelResponseError, "no verifiable quotes"),
+        ):
+            filing_products._read_products(FILING)
+        self.assertEqual(model.call_count, 1)
+
+    def test_rejects_a_verification_response_with_unknown_id(self):
+        document = b"<h2>Item 1. Business</h2><p>We offer AlphaSuite to enterprises.</p>"
+        content = json.dumps({"products": [product("AlphaSuite", "p1")]})
+        with (
+            patch.object(filing_products, "fetch_filing_document", return_value=document),
+            patch.object(filing_products, "generate_json", side_effect=[
+                ("test", content),
+                ("test", '{"product_ids": [999]}'),
+            ]),
+            self.assertRaisesRegex(LocalModelResponseError, "unknown candidate"),
+        ):
+            filing_products._read_products(FILING)
+
+    def test_keeps_verified_products_after_another_batch_fails_without_caching_partial_results(self):
+        data = [
+            ("Cloud Services", "We provide AlphaSuite to businesses."),
+            ("Storage Services", "We offer StorageBox for businesses."),
+            ("Support Services", "We offer BravoCare to enterprise customers."),
+            ("Facilities", "We offer DeltaCare for logistics teams."),
+        ]
+        sections = "".join(f"<h3>{section}</h3><p>{text}</p>" for section, text in data)
+        document = f"<h2>Item 1. Business</h2>{sections}".encode()
+        replies = [
+            LocalModelResponseError("Ollama reached the analysis output limit."),
+            ("test", json.dumps({"products": [product("DeltaCare", "p4")]})),
+            ("test", '{"product_ids": [1, 999]}'),
+        ]
+        with (
+            patch.object(filing_products, "find_business_filing", return_value=FILING),
+            patch.object(filing_products, "fetch_filing_document", return_value=document),
+            patch.object(filing_products, "generate_json", side_effect=replies),
+            self.assertLogs("workflows.filing_products", level="WARNING") as logs,
+        ):
+            report = filing_products.extract_filing_products("SAMPLE")
+
+        self.assertIn("Ollama reached the analysis output limit", logs.output[0])
+        self.assertEqual(report.status, "available")
+        self.assertEqual([item.name for item in report.items], ["DeltaCare"])
+        self.assertEqual(filing_products._read_products.cache_info().currsize, 0)
+
+    def test_groups_explicit_variants_even_when_their_evidence_differs(self):
+        section = "The Claude Model Family"
+        family_name = "Mythos (including Fable)"
+        mythos_quote = "Mythos is available by invitation."
+        family_quote = f"•{family_name}. {mythos_quote} Fable is generally available."
+        fable_quote = "Fable is generally available and supports document workflows."
+        passages = [
+            FilingPassage("p89", section, family_quote, (family_quote,), ()),
+            FilingPassage("p90", section, fable_quote, (fable_quote,), ()),
+        ]
+        family = filing_products.FilingProduct(
+            name=family_name, description="Dwa warianty.", kind="product_family",
+            passage_id="p89", source_id="family", section=section, source_quote=family_quote,
+        )
+        mythos = filing_products.FilingProduct(
+            name="Mythos", description="Dostęp na zaproszenie.", kind="model", availability="restricted",
+            passage_id="p89", source_id="mythos", section=section, source_quote=mythos_quote,
+        )
+        fable = filing_products.FilingProduct(
+            name="Fable", description="Ogólnodostępny model do pracy z dokumentami.", kind="model",
+            availability="general", passage_id="p90", source_id="fable", section=section, source_quote=fable_quote,
+        )
+
+        items = filing_products._select_products([fable, mythos, family], passages)
+
+        self.assertEqual([item.name for item in items], [family_name])
+        self.assertEqual([(item.name, item.availability, item.source_id) for item in items[0].variants], [
+            ("Mythos", "restricted", "family"), ("Fable", "general", "fable"),
+        ])
+        self.assertEqual([item.source_quote for item in items[0].variants], [None, fable_quote])
+        self.assertNotIn("source_quote", items[0].model_dump()["variants"][1])
+
+    def test_selects_named_market_products_before_repeating_the_company_overview(self):
+        overview = "We offer the DRIVE stack, Clara, Omniverse, and AI Enterprise for different industries."
+        quotes = {
+            "Blackwell Ultra": "Blackwell Ultra accelerates demanding AI workloads.",
+            "NVLink": "NVLink connects GPUs across data center systems.",
+            "GeForce RTX 50 Series": "GeForce RTX 50 Series powers graphics on gaming PCs.",
+            "GeForce NOW": "GeForce NOW provides cloud gaming.",
+            "DRIVE stack": "The DRIVE stack supports automated driving in passenger vehicles.",
+        }
+        document = f"""
+            <h2>Item 1. Business</h2>
+            <h3>Our Company</h3><p>{overview}</p>
+            <h3>Our Markets</h3><p>We serve Data Center, Gaming, and Automotive.</p>
+            <h4>Data Center</h4><p>{quotes['Blackwell Ultra']} {quotes['NVLink']}</p>
+            <h4>Gaming</h4><p>{quotes['GeForce RTX 50 Series']} {quotes['GeForce NOW']}</p>
+            <h4>Automotive</h4><p>{quotes['DRIVE stack']}</p>
+        """.encode()
+        overview_names = ("DRIVE stack", "Clara", "Omniverse", "AI Enterprise")
+        verified_overview_ids = []
+
+        def response(messages, schema):
+            context = json.loads(messages[1]["content"])
+            if "product_ids" in schema["properties"]:
+                verified_overview_ids.extend(
+                    item["id"] for item in context["candidates"] if item["source_quote"] == overview
+                )
+                return "test", json.dumps({"product_ids": [item["id"] for item in context["candidates"]]})
+
+            candidates = []
+            for passage in context["passages"]:
+                for number, sentence in passage["sentences"].items():
+                    names = overview_names if sentence == overview else [
+                        name for name, quote in quotes.items() if quote == sentence
+                    ]
+                    candidates.extend(product(name, passage["id"], int(number)) for name in names)
+            return "test", json.dumps({"products": candidates})
+
+        with (
+            patch.object(filing_products, "fetch_filing_document", return_value=document),
+            patch.object(filing_products, "generate_json", side_effect=response),
+        ):
+            items = filing_products._read_products(FILING)
+
+        self.assertEqual(len(verified_overview_ids), 4)
+        self.assertEqual({item.name for item in items[:5]}, set(quotes))
+        self.assertEqual(len(items), 6)
+        self.assertEqual(sum(item.source_quote == overview for item in items), 1)
+
+    def test_reuses_source_id_when_two_products_cite_the_same_sentences(self):
+        document = b"<h2>Item 1. Business</h2><p>We provide AlphaSuite and BravoCare to teams.</p>"
+        responses = [
+            ("test", json.dumps({"products": [product("AlphaSuite", "p1"), product("BravoCare", "p1")]})),
+            ("test", '{"product_ids": [1, 2]}'),
+        ]
+        with (
+            patch.object(filing_products, "fetch_filing_document", return_value=document),
+            patch.object(filing_products, "generate_json", side_effect=responses),
+        ):
+            items = filing_products._read_products(FILING)
+
+        self.assertEqual([item.name for item in items], ["AlphaSuite", "BravoCare"])
+        self.assertEqual(items[0].source_id, items[1].source_id)
+
+    def test_prioritizes_model_families_and_deduplicates_overlapping_citations(self):
+        distraction = "".join(
+            f"<h3>Platform Services {index}</h3><p>We provide TradeTools{index} to customers.</p>"
+            for index in range(16)
+        )
+        model_section = "".join([
+            positioned_line("The Claude Model Family", 361, weight="bold"),
+            positioned_line("Claude models, including Sonnet, support text and code.", 382),
+            positioned_line("•Mythos (including Fable). Fable is open to", 436.6, left=90),
+            positioned_line("all customers. Access to Mythos is limited to", 448, left=108),
+            positioned_line("approved users. Both moved to version 5.2 in November.", 459.4, left=108),
+            positioned_line("•Opus. This class handles tasks requiring", 582.4, left=90),
+            positioned_line("complex reasoning.", 593.8, left=108),
+            positioned_line("•Sonnet: It balances speed and price", 637, left=90),
+            positioned_line("for everyday work.", 648.4, left=108),
+            positioned_line("•Haiku. Our fast, affordable model is built", 680.2, left=90),
+            positioned_line("for high volumes.", 691.6, left=108),
+        ])
+        document = f"""
+            <h2>Business</h2>
+            {distraction}
+            <div>{model_section}</div>
+            <h3>Direct Applications and Integrations</h3>
+            <p>•<b>Claude Code.</b> This application helps software developers with their code.</p>
+            <h2>Management</h2>
+        """.encode()
+        filing = replace(FILING, form="424B4")
+        expected_retries = []
+        mythos_description = "Fable jest ogólnodostępny, a Mythos wymaga zgody."
+        cut_description = f"{mythos_description} Warianty {('wyraz ' * 60)}"[:279] + "吾"
+
+        def response(messages, schema):
+            context = json.loads(messages[1]["content"])
+            if "product_ids" in schema["properties"]:
+                return "test", json.dumps({"product_ids": [item["id"] for item in reversed(context["candidates"])]})
+
+            expected_retries.extend(context["expected_names"])
+            candidates = []
+            for passage in context["passages"]:
+                if any(sentence.startswith("Claude models, including Sonnet") for sentence in passage["sentences"].values()):
+                    candidates.append(product("Sonnet", passage["id"], kind="model"))
+                for name in passage["listed_products"]:
+                    if name in {"Haiku", "Sonnet"} and name not in context["expected_names"]:
+                        continue
+                    details = {"kind": "application" if name == "Claude Code" else "model"}
+                    if name.startswith("Mythos"):
+                        details.update(availability="mixed", description=cut_description)
+                        candidates.append(product("Fable", passage["id"], kind="model"))
+                        candidates.append(product("Mythos", passage["id"], first_sentence=2, kind="model"))
+                    candidates.append(product(name, passage["id"], last_sentence=len(passage["sentences"]), **details))
+            return "test", json.dumps({"products": candidates})
+
+        with (
+            patch.object(filing_products, "fetch_filing_document", return_value=document),
+            patch.object(filing_products, "generate_json", side_effect=response),
+        ):
+            report = filing_products._read_products(filing)
+
+        self.assertCountEqual(expected_retries, ["Haiku", "Sonnet"])
+        self.assertEqual({item.name for item in report[:4]}, {"Mythos (including Fable)", "Opus", "Sonnet", "Haiku"})
+        self.assertEqual(report[4].name, "Claude Code")
+        self.assertEqual(len(report), 5)
+        self.assertEqual(len({item.source_id for item in report}), len(report))
+        sonnet = next(item for item in report if item.name == "Sonnet")
+        self.assertEqual(sonnet.source_quote, "•Sonnet: It balances speed and price for everyday work.")
+        mythos = next(item for item in report if item.name.startswith("Mythos"))
+        self.assertEqual([item.name for item in mythos.variants], ["Mythos", "Fable"])
+        self.assertTrue(all(item.source_id == mythos.source_id for item in mythos.variants))
+        self.assertEqual(mythos.availability, "mixed")
+        self.assertEqual(mythos.description, mythos_description)
+        self.assertEqual(mythos.source_quote, (
+            "•Mythos (including Fable). Fable is open to all customers. "
+            "Access to Mythos is limited to approved users. Both moved to version 5.2 in November."
+        ))

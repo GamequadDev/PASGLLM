@@ -22,7 +22,7 @@ class LocalModelResponseError(RuntimeError):
 
 def generate_json(messages: list[dict[str, str]], schema: dict) -> tuple[str, str]:
     base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
-    model = os.getenv("OLLAMA_MODEL", "qwen3.5:9b-q4_K_M")
+    model = os.getenv("OLLAMA_MODEL", "gemma4:12b")
     try:
         timeout = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "120"))
     except ValueError as exc:

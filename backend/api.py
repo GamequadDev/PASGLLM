@@ -141,7 +141,11 @@ def download_company_filing(ticker: str, accession_number: str | None = None) ->
     )
 
 
-@router.post("/company/{ticker}/analysis", response_model=CompanyAnalysisResponse)
+@router.post(
+    "/company/{ticker}/analysis",
+    response_model=CompanyAnalysisResponse,
+    responses={502: {"description": "Market data or local model response error."}},
+)
 def generate_company_report(ticker: str) -> CompanyAnalysisResponse:
     """Generate a company analysis in Polish using the local model."""
     try:
