@@ -1,9 +1,11 @@
-from fastapi import APIRouter, Query, HTTPException, Response
+from datetime import datetime, timedelta, timezone
+from sqlalchemy.orm import Session 
+from fastapi import APIRouter, Query, HTTPException, Response, Depends
 from typing import List
 from data.edgar import CompanyFiling, EdgarError, EdgarNotFound, download_annual_filing, fetch_annual_filings
 from data.market_data import fetch_stock_data, MarketDataError
 from graph_engine import StockGraph, CompanyNode, RelationEdge
-from database import init_db, SessionLocal, CompanyDB, RelationDB, ProductDB
+from database import init_db, SessionLocal, get_db, CompanyDB, RelationDB, ProductDB, MarketSnapshotDB, QuarterlyFinancialDB
 from local_model import LocalModelResponseError, LocalModelTimeout, LocalModelUnavailable
 from workflows.company_report import CompanyAnalysisResponse, company_report_workflow
 
@@ -91,11 +93,54 @@ def analyze_connections(tickers: List[str] = Query(..., description="Lista ticke
         "graph": graph.get_subgraph_for_tickers(normalized)
     }
 
+CACHE_TTL_MINUTES = 60
 @router.get("/company/{ticker}")
-def get_company_report(ticker: str):
+def get_company_report(
+    ticker: str,
+    force_refresh: bool = Query(default=False, description="Force refresh of market data"),
+    db: Session = Depends(get_db)
+    ):
     ticker_clean = ticker.strip().upper()
     node = graph.nodes.get(ticker_clean)
+    now = datetime.now(timezone.utc)
 
+    latest_snapshot = db.query(MarketSnapshotDB).filter_by(company_ticker=ticker_clean).order_by(MarketSnapshotDB.id.desc()).first()
+    if latest_snapshot and not force_refresh:
+        fetched_at = latest_snapshot.fetched_at
+        if fetched_at.tzinfo is None:
+            fetched_at = fetched_at.replace(tzinfo=timezone.utc)
+
+        if now - fetched_at < timedelta(minutes=CACHE_TTL_MINUTES):
+            company_db = db.query(CompanyDB).filter(CompanyDB.ticker == ticker_clean).first()
+            quarters_db = db.query(QuarterlyFinancialDB).filter(QuarterlyFinancialDB.company_ticker == ticker_clean).order_by(QuarterlyFinancialDB.period_end.desc()).all()
+            return {
+                "ticker": ticker_clean,
+                "cached": True,
+                "fetched_at": fetched_at.isoformat(),
+                "graph_profile": node,
+                "market_data": {
+                    "symbol": ticker_clean,
+                    "name": company_db.name if company_db else ticker_clean,
+                    "exchange": company_db.exchange if company_db else None,
+                    "session_date": latest_snapshot.session_date,
+                    "latest_session_price": latest_snapshot.latest_session_price,
+                    "session_change_pct": latest_snapshot.session_change_pct,
+                    "sma_50": latest_snapshot.sma_50,
+                    "market_cap": latest_snapshot.market_cap,
+                    "trailing_pe": latest_snapshot.trailing_pe,
+                    "revenue_qoq_pct": latest_snapshot.revenue_qoq_pct,
+                    "price_currency": latest_snapshot.price_currency,
+                    "financial_currency": quarters_db[0].currency if quarters_db else None,
+                    "quarterly_financials": [
+                        {
+                            "period_end": q.period_end,
+                            "revenue": q.revenue,
+                            "net_income": q.net_income
+                        }
+                        for q in quarters_db
+                    ],
+                },
+            }
     try:
         financials = fetch_stock_data(ticker_clean)
     except ValueError as exc:
@@ -103,8 +148,58 @@ def get_company_report(ticker: str):
     except MarketDataError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
 
+    company_db = db.query(CompanyDB).filter(CompanyDB.ticker == ticker_clean).first()
+    if not company_db:
+        company_db = CompanyDB(
+            ticker=ticker_clean,
+            name=financials.get("name") or ticker_clean,
+            exchange=financials.get("exchange"),
+            market="US"
+        )
+        db.add(company_db)
+    else:
+        if financials.get("exchange"):
+            company_db.exchange = financials["exchange"]
+        company_db.updated_at = now
+        
+    snapshot = MarketSnapshotDB(
+        company_ticker=ticker_clean,
+        session_date=str(financials.get("session_date") or ""),
+        latest_session_price=financials.get("latest_session_price"),
+        session_change_pct=financials.get("session_change_pct"),
+        sma_50=financials.get("sma_50"),
+        market_cap=financials.get("market_cap"),
+        trailing_pe=financials.get("trailing_pe"),
+        revenue_qoq_pct=financials.get("revenue_qoq_pct"),
+        price_currency=financials.get("price_currency") or "USD",
+        fetched_at=now
+    )
+    db.add(snapshot)
+
+    fin_currency = financials.get("financial_currency") or "USD"
+    for q in financials.get("quarterly_financials") or []:
+        period_end = str(q.get("period_end") or "")
+        if not period_end:
+            continue
+        existing_q = db.query(QuarterlyFinancialDB).filter_by(company_ticker=ticker_clean, period_end=period_end).first()
+        if existing_q:
+            existing_q.revenue = q.get("revenue")
+            existing_q.net_income = q.get("net_income")
+            existing_q.currency = fin_currency
+        else:
+            db.add(QuarterlyFinancialDB(
+                company_ticker=ticker_clean,
+                period_end=period_end,
+                revenue=q.get("revenue"),
+                net_income=q.get("net_income"),
+                currency=fin_currency
+            ))
+    db.commit()
+
     return {
         "ticker": financials["symbol"],
+        "cached": False,
+        "fetched_at": now.isoformat(),
         "graph_profile": node,
         "market_data": financials
     }
