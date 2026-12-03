@@ -10,6 +10,3 @@
 ## Wykres kołowy
 ![Wykres 2](graf2.png)
 
-##Spółki i ich opisy
-(spolki PASGLLM.png)
-(spolki2PASGLLM.png)
