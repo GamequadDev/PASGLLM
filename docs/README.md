@@ -11,5 +11,5 @@
 ![Wykres 2](graf2.png)
 
 ##Spółki i ich opisy
-![Spółki].(spolki PASGLLM.png)
-![].(spolki2PASGLLM.png)
+![Spółki](spolki PASGLLM.png)
+![](spolki2PASGLLM.png)
