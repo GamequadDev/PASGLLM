@@ -2,15 +2,16 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session 
 from fastapi import APIRouter, Query, HTTPException, Response, Depends
 from typing import List
+from neo4j_engine import Neo4jStockGraph
 from data.edgar import CompanyFiling, EdgarError, EdgarNotFound, download_annual_filing, fetch_annual_filings
 from data.market_data import fetch_stock_data, MarketDataError
-from graph_engine import StockGraph, CompanyNode, RelationEdge
+from graph_engine import CompanyNode, RelationEdge
 from database import init_db, SessionLocal, get_db, CompanyDB, RelationDB, ProductDB, MarketSnapshotDB, QuarterlyFinancialDB
 from local_model import LocalModelResponseError, LocalModelTimeout, LocalModelUnavailable
 from workflows.company_report import CompanyAnalysisResponse, company_report_workflow
 
 router = APIRouter(prefix="/api")
-graph = StockGraph()
+graph = Neo4jStockGraph()
 
 def init_and_load_graph():
     init_db()
@@ -101,7 +102,7 @@ def get_company_report(
     db: Session = Depends(get_db)
     ):
     ticker_clean = ticker.strip().upper()
-    node = graph.nodes.get(ticker_clean)
+    node = graph.get_company(ticker_clean)
     now = datetime.now(timezone.utc)
 
     latest_snapshot = db.query(MarketSnapshotDB).filter_by(company_ticker=ticker_clean).order_by(MarketSnapshotDB.id.desc()).first()
