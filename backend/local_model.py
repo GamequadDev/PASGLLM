@@ -20,7 +20,9 @@ class LocalModelResponseError(RuntimeError):
     """Ollama returned an invalid or incomplete response."""
 
 
-def generate_json(messages: list[dict[str, str]], schema: dict) -> tuple[str, str]:
+def generate_json(
+    messages: list[dict[str, str]], schema: dict, *, max_output_tokens: int = 768,
+) -> tuple[str, str]:
     base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
     model = os.getenv("OLLAMA_MODEL", "gemma4:12b")
     try:
@@ -37,7 +39,7 @@ def generate_json(messages: list[dict[str, str]], schema: dict) -> tuple[str, st
             "format": schema,
             "stream": False,
             "think": False,
-            "options": {"num_ctx": 4096, "num_predict": 768, "temperature": 0},
+            "options": {"num_ctx": 4096, "num_predict": max_output_tokens, "temperature": 0},
         }).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",

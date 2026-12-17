@@ -26,14 +26,14 @@ def _change_pct(current: float | None, previous: float | None) -> float | None:
     return (current / previous - 1) * 100
 
 
-def fetch_stock_data(symbol: str) -> dict:
-    """Return JSON-ready prices and fundamentals for a U.S.-listed stock."""
+def _normalize_stock_symbol(symbol: str) -> str:
     symbol = symbol.strip().upper()
     if not re.fullmatch(r"[A-Z]{1,6}(?:[.-][A-Z]{1,3})?", symbol):
         raise ValueError("Expected a U.S. stock symbol such as NVDA or BRK.B.")
-    symbol = symbol.replace(".", "-")
+    return symbol.replace(".", "-")
 
-    ticker = yf.Ticker(symbol)
+
+def _fetch_stock_profile(ticker: yf.Ticker, symbol: str) -> dict:
     try:
         info = ticker.get_info()
     except Exception as exc:
@@ -42,6 +42,21 @@ def fetch_stock_data(symbol: str) -> dict:
         raise MarketDataError(f"Yahoo Finance returned no stock profile for {symbol}.")
     if info.get("market") != "us_market" or info.get("quoteType") != "EQUITY":
         raise ValueError(f"{symbol} is not a U.S.-listed stock in Yahoo Finance.")
+    return info
+
+
+def fetch_stock_identity(symbol: str) -> tuple[str, str]:
+    """Return the normalized ticker and search name for a U.S.-listed stock."""
+    symbol = _normalize_stock_symbol(symbol)
+    info = _fetch_stock_profile(yf.Ticker(symbol), symbol)
+    return symbol, info.get("longName") or info.get("shortName") or symbol
+
+
+def fetch_stock_data(symbol: str) -> dict:
+    """Return JSON-ready prices and fundamentals for a U.S.-listed stock."""
+    symbol = _normalize_stock_symbol(symbol)
+    ticker = yf.Ticker(symbol)
+    info = _fetch_stock_profile(ticker, symbol)
 
     try:
         history = ticker.history(period="6mo", interval="1d", auto_adjust=False)

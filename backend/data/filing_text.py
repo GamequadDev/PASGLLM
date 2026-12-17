@@ -21,7 +21,7 @@ HIDDEN_ELEMENTS = (
 )
 SECTION_HEADINGS = {
     "10-K": (r"^item\s+1\b[.\s:\-–—]*business\b", r"^item\s+(?:1[abc]|2)\b"),
-    "20-F": (r"^item\s+4\b[.\s:\-–—]*information\s+on\s+the\s+company\b", r"^item\s+(?:4a|5)\b"),
+    "20-F": (r"^item\s+4\b[.\s:\-–—]*information\s+(?:on|about)\s+[^\n]{1,100}$", r"^item\s+(?:4a|5)\b"),
     **dict.fromkeys(PROSPECTUS_FORMS, (
         r"^(?:(?:our|description of)[^\S\n]+)?business(?:[^\S\n]+\d+)?$",
         r"^(?:management|our management|executive compensation)(?:[^\S\n]+\d+)?$",
@@ -34,7 +34,8 @@ LEFT_STYLE = re.compile(r"(?:^|;)\s*left\s*:\s*(\d+(?:\.\d+)?)pt\b", re.IGNORECA
 LINE_HEIGHT_STYLE = re.compile(r"(?:^|;)\s*line-height\s*:\s*(\d+(?:\.\d+)?)pt\b", re.IGNORECASE)
 NAVIGATION = re.compile(r"^(?:\d+|(?:back to )?table of contents)$", re.IGNORECASE)
 OFFER_LANGUAGE = re.compile(
-    r"\b(?:we|our company)\s+(?:also\s+)?(?:offer|sell|license|manufacture|provide|produce)\w*\b"
+    r"\b(?:we|(?:our|the) company)\s+(?:(?:also|currently)\s+)?(?:offer|sell|license|manufacture|provide|produce)\w*\b"
+    r"|\b(?:line|products?|portfolio|brands?|offerings?|services?),?\s+includ(?:es?|ing)\b"
     r"|\bour\s+(?:[\w-]+\s+){0,3}(?:offerings|products|services|platforms)\b",
     re.IGNORECASE,
 )
@@ -48,7 +49,7 @@ FAMILY_HEADING = re.compile(
 )
 PORTFOLIO_HEADING = re.compile(
     r"\b(?:(?:our|main|core|key)\s+(?:models|products|offerings)|"
-    r"products and services|(?:direct|first[- ]party) applications)\b",
+    r"products and (?:services|brands)|(?:direct|first[- ]party) applications)\b|^(?:products|services|what we offer)$",
     re.IGNORECASE,
 )
 BUSINESS_LINE_OVERVIEW = re.compile(
@@ -61,11 +62,15 @@ COMPANY_OVERVIEW = re.compile(
 )
 OTHER_HEADING = re.compile(
     r"\b(?:competition|competitors|competitive|employees|human capital|intellectual property|"
-    r"regulation|government|sustainability|risks?|properties|growth strategy|model releases|"
+    r"regulation|government|sustainability|risk factors|risks|properties|growth strategy|model releases|"
     r"platform features|context management)\b",
     re.IGNORECASE,
 )
 RELEASE_LANGUAGE = re.compile(r"\b(?:launched|shipped|introduced|available|portfolio|we also offer)\b", re.IGNORECASE)
+PRODUCT_DESCRIPTION = re.compile(
+    r"\b(?:is our (?:family|suite)|(?:products?|services?|devices|solutions?),? including|"
+    r"(?:[A-Z][\w’+-]* ){1,5}(?:is (?:a|our|the)|offers|provides|includes|enables|allows))\b"
+)
 BRAND_STYLE = re.compile(r"[™®]|\b[A-Z][a-z]+[A-Z][a-zA-Z0-9]+\b")
 LIST_MARKER = re.compile(r"^[•●▪◦‣]\s*")
 LIST_LABEL = re.compile(r"(?P<label>[A-Z][^!?]{1,79}?)[.:]\s+(?=\S)")
@@ -75,8 +80,14 @@ SENTENCE_BOUNDARY = re.compile(
 )
 SENTENCE_END = re.compile(r"[.!?][\"'’”)]*$")
 PASSAGE_CHARS = 1250
-MAX_PASSAGES = 12
+BASE_PASSAGES = 12
+MAX_ADDITIONAL_PASSAGES = 24
 RESERVED_PORTFOLIO_PASSAGES = 6
+PRODUCT_COLUMN = re.compile(r"(?:(?:product|service|brand|model)(?:s| name)?|product / service)", re.I)
+SUPPLEMENT_SECTION = re.compile(
+    r"\b(?:revenue recognition|disaggregation of revenue|segment information|products and services|"
+    r"management['’]s discussion|operating and financial review|business segments|product portfolio)\b", re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -102,6 +113,7 @@ class TextBlock:
     text: str
     heading: bool
     list_item: bool = False
+    table_label: str | None = None
 
 
 @dataclass(frozen=True)
@@ -131,6 +143,35 @@ def _positioned_line(element: etree._Element) -> PositionedLine | None:
     if top and left and height:
         return PositionedLine(page, float(top[1]), float(left[1]), float(height[1]))
     return None
+
+
+def _product_rows(tree: etree._Element) -> dict[etree._Element, TextBlock]:
+    """Keep row boundaries only for tables with an explicit product column."""
+    rows = {}
+    for table in tree.iter("table"):
+        column = None
+        for row in table.xpath("./tr | ./thead/tr | ./tbody/tr"):
+            cells = row.xpath("./th | ./td")
+            if len(cells) < 2 or row.find(".//table") is not None:
+                continue
+            values = [" ".join(cell.text_content().split()) for cell in cells]
+            header = next((i for i, value in enumerate(values) if PRODUCT_COLUMN.fullmatch(value)), None)
+            if header is not None and any(re.search(r"[a-zA-Z]{3}", v) for i, v in enumerate(values) if i != header):
+                column = header
+                continue
+            if column is None or column >= len(values):
+                continue
+            name = values[column]
+            if not (2 <= len(name) <= 80 and any(c.isalpha() for c in name)) or any(
+                re.fullmatch(r"[$€(]?\s*[\d,.]+\s*[%)]?", v) for v in values if v
+            ):
+                continue
+            if not any(re.search(r"[a-zA-Z]{3}", v) for i, v in enumerate(values) if i != column):
+                continue
+            text = " ".join(v for v in values if v)
+            if len(text) <= PASSAGE_CHARS:
+                rows[row] = TextBlock(text, False, table_label=name)
+    return rows
 
 
 def _visible_blocks(document: bytes) -> list[TextBlock]:
@@ -179,9 +220,16 @@ def _visible_blocks(document: bytes) -> list[TextBlock]:
         parts.clear()
         has_plain_text = False
 
-    for event, element in etree.iterwalk(tree, events=("start", "end")):
+    rows = _product_rows(tree)
+    walker = etree.iterwalk(tree, events=("start", "end"))
+    for event, element in walker:
         if element.tag in BLOCK_ELEMENTS:
             flush()
+        if event == "start" and element in rows:
+            blocks.append(rows[element])
+            previous_line = None
+            walker.skip_subtree()
+            continue
         bold = isinstance(element.tag, str) and (
             element.tag in BOLD_ELEMENTS or BOLD_STYLE.search(element.get("style", ""))
         )
@@ -224,7 +272,7 @@ def _business_blocks(blocks: list[TextBlock], form: str) -> list[TextBlock]:
         if offset < end and block_end > start:
             body = block.text[max(0, start - offset):end - offset].strip()
             if body and not NAVIGATION.fullmatch(body):
-                selected.append(TextBlock(body, block.heading and body == block.text, block.list_item))
+                selected.append(replace(block, text=body, heading=block.heading and body == block.text))
         if block_end >= end:
             break
         offset = block_end + 1
@@ -285,9 +333,24 @@ def _passages(blocks: list[TextBlock], section: str) -> list[FilingPassage]:
             flush()
             section = block.text
             continue
-        label, prefix_end = _list_label(block)
-        if label and _product_priority(section):
+        if block.table_label:
             flush()
+            append(block.text, True)
+            labels.append(block.table_label)
+            flush()
+            continue
+        label, prefix_end = _list_label(block)
+        if label and (_product_priority(section) or OFFER_HEADING.search(section)):
+            flush()
+        if block.list_item and len(block.text) <= PASSAGE_CHARS and not SENTENCE_END.search(block.text):
+            # A complete bullet may end with a semicolon, "and", or no punctuation.
+            if not label and 2 <= len(LIST_MARKER.sub("", block.text)) <= 80 and _product_priority(section):
+                label = LIST_MARKER.sub("", block.text).rstrip(";,")
+            if label:
+                flush()
+                labels.append(label)
+            append(block.text, True)
+            continue
         block_sentences = SENTENCE_BOUNDARY.split(block.text[prefix_end:])
         if prefix_end:
             block_sentences[0] = block.text[:prefix_end] + block_sentences[0]
@@ -316,12 +379,27 @@ def _product_score(passage: FilingPassage) -> int:
     )
 
 
-def business_passages(document: bytes, form: str) -> list[FilingPassage]:
-    """Return bounded passages while distributing coverage across subsections."""
+def _supplements(blocks: list[TextBlock]) -> list[TextBlock]:
+    """Include focused notes and MD&A excerpts without importing unrelated risk sections."""
+    selected = []
+    active = False
+    for block in blocks:
+        if block.heading or re.match(r"^item\s+\d+\w?\b", block.text, re.I):
+            active = bool(SUPPLEMENT_SECTION.search(block.text)) and not OTHER_HEADING.search(block.text)
+            if active:
+                selected.append(replace(block, heading=True))
+        elif active and (block.table_label or OFFER_LANGUAGE.search(block.text) or BRAND_STYLE.search(block.text)):
+            selected.append(block)
+    return selected
+
+
+def filing_passages(document: bytes, form: str) -> list[FilingPassage]:
+    """Build the searchable corpus before applying the model input budget."""
     if form not in SECTION_HEADINGS:
         return []
     try:
-        blocks = _business_blocks(_visible_blocks(document), form)
+        visible = _visible_blocks(document)
+        blocks = _business_blocks(visible, form)
     except etree.ParserError:
         return []
 
@@ -341,6 +419,16 @@ def business_passages(document: bytes, form: str) -> list[FilingPassage]:
             replace(passage, business_line=True) if passage.section in business_line_sections else passage
             for passage in passages
         ]
+    if form not in PROSPECTUS_FORMS:
+        seen = {p.text for p in passages}
+        for extra in _passages(_supplements(visible), section):
+            if extra.text not in seen:
+                passages.append(replace(extra, id=f"p{len(passages) + 1}"))
+                seen.add(extra.text)
+    return passages
+
+
+def select_passages(passages: list[FilingPassage]) -> list[FilingPassage]:
     scored = sorted(((_product_score(passage), passage) for passage in passages), key=itemgetter(0), reverse=True)
     groups: dict[str, list[tuple[int, FilingPassage]]] = {}
     for score, passage in scored:
@@ -363,7 +451,30 @@ def business_passages(document: bytes, form: str) -> list[FilingPassage]:
     portfolio.sort(key=itemgetter(0, 1, 2), reverse=True)
     selected = {passage.id for _, _, _, passage in portfolio[:RESERVED_PORTFOLIO_PASSAGES]}
     for _, passage in ranked:
-        if len(selected) == MAX_PASSAGES:
+        if len(selected) == BASE_PASSAGES:
             break
         selected.add(passage.id)
+    # Keep explicit catalogues intact. Additional narrative evidence has a separate budget.
+    seen = {p.text for _, p in ranked if p.id in selected}
+    extra = 0
+    for _, passage in ranked:
+        if passage.text in seen or OTHER_HEADING.search(passage.section):
+            continue
+        if not passage.listed_products:
+            if extra >= MAX_ADDITIONAL_PASSAGES or not (
+                passage.product_priority or OFFER_LANGUAGE.search(passage.text)
+                or (OFFER_HEADING.search(passage.section) and (
+                    BRAND_STYLE.search(passage.text) or PRODUCT_DESCRIPTION.search(passage.text)
+                ))
+                or (len(passage.section.split()) >= 2 and passage.text.startswith(passage.section + " "))
+                or " is our family " in passage.text or "we launched our " in passage.text.lower()
+            ):
+                continue
+            extra += 1
+        seen.add(passage.text)
+        selected.add(passage.id)
     return [passage for _, passage in ranked if passage.id in selected]
+
+
+def business_passages(document: bytes, form: str) -> list[FilingPassage]:
+    return select_passages(filing_passages(document, form))

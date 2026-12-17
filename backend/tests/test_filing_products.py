@@ -6,7 +6,7 @@ from unittest.mock import patch
 from data.edgar import CompanyFiling
 from data.filing_text import PASSAGE_CHARS, FilingPassage, business_passages
 from local_model import LocalModelResponseError
-from workflows import filing_products
+from workflows import filing_products, product_search
 
 
 FILING = CompanyFiling(
@@ -40,6 +40,40 @@ def positioned_line(text, top, left=72, weight="normal"):
 
 
 class BusinessPassagesTests(unittest.TestCase):
+    def test_retains_entire_catalogue_and_semicolon_lists(self):
+        body = "".join(f"<li>Atlas {i}: A platform for shops;</li>" for i in range(18))
+        document = f"<h2>Item 1. Business</h2><h3>Products</h3><ul>{body}</ul>".encode()
+        passages = business_passages(document, "10-K")
+        self.assertCountEqual(
+            [n for p in passages for n in p.listed_products], [f"Atlas {i}" for i in range(18)]
+        )
+        self.assertTrue(all(None not in p.sentences for p in passages))
+
+    def test_product_table_keeps_each_name_with_its_own_description(self):
+        document = b"""
+            <h2>Item 4. Information about Example</h2><h3>Products</h3>
+            <table><tr><th>Product</th><th>Use</th></tr>
+            <tr><td>Atlas Pro</td><td>Inventory management</td></tr>
+            <tr><td>Nova</td><td>Customer support</td></tr></table>
+            <h2>Item 4A. Other</h2>
+        """
+        passages = business_passages(document, "20-F")
+        self.assertCountEqual(
+            [(p.listed_products, p.sentences) for p in passages if p.listed_products],
+            [(("Atlas Pro",), ("Atlas Pro Inventory management",)), (("Nova",), ("Nova Customer support",))],
+        )
+
+    def test_supplements_do_not_absorb_risk_factors(self):
+        document = b"""
+            <h2>Item 1. Business</h2><p>We sell CoreSuite.</p>
+            <h2>Item 1A. Risk Factors</h2><p>We sell RiskSuite.</p>
+            <h2>Revenue Recognition</h2><p>We license DeltaSuite to retailers.</p>
+            <h2>Competition</h2><p>We sell UnrelatedSuite.</p>
+        """
+        self.assertCountEqual([p.text for p in business_passages(document, "10-K")], [
+            "We sell CoreSuite.", "We license DeltaSuite to retailers.",
+        ])
+
     def test_extracts_body_subsections_and_skips_navigation_and_hidden_text(self):
         document = b"""
             <table><tr><td>Item 1.</td><td>Business</td><td>1</td></tr>
@@ -79,7 +113,7 @@ class BusinessPassagesTests(unittest.TestCase):
             "<h2>Item 4A. Unresolved Staff Comments</h2>"
         )
         passages = business_passages(document.encode(), "20-F")
-        self.assertEqual(len(passages), 12)
+        self.assertGreater(len(passages), 12)
         self.assertIn("Field Services", {passage.section for passage in passages[:4]})
         self.assertEqual(len({passage.id for passage in passages}), len(passages))
 
@@ -128,6 +162,116 @@ class BusinessPassagesTests(unittest.TestCase):
 
 
 class FilingProductsTests(unittest.TestCase):
+    def test_comparison_uses_normalized_names_without_inventing_discontinuations(self):
+        previous = replace(FILING, filing_date="2025-01-31", report_date="2024-12-31")
+        def item(name):
+            return filing_products.FilingProduct(
+                name=name, description="Opis.", kind="product", passage_id="p1", source_id="s1",
+                section="Products", source_quote=f"We offer {name} to consumers.",
+            )
+        current = filing_products.FilingProducts("available", FILING, (item("CloudPro"), item("NewSuite")))
+        with (
+            patch.object(filing_products, "fetch_annual_filings", return_value=[FILING, previous]),
+            patch.object(filing_products, "_read_products", return_value=(item("Cloud-Pro"), item("Legacy"))),
+        ):
+            comparison = filing_products.compare_previous_filing("TEST", current)
+            self.assertEqual(comparison.in_both, ["CloudPro"])
+            self.assertEqual(comparison.current_only, ["NewSuite"])
+            self.assertEqual(comparison.previous_only, ["Legacy"])
+            self.assertIsNone(filing_products.compare_previous_filing("TEST", replace(current, partial=True)))
+
+    def test_filters_acquired_company_and_platform_targets(self):
+        self.assertTrue(filing_products._incidental_name("Acme", "Our acquisition of Acme expanded our business."))
+        self.assertTrue(filing_products._incidental_name("Fiber", "Our platforms for Copper and Fiber."))
+        self.assertFalse(filing_products._incidental_name("Atlas", "We offer Atlas for enterprise customers."))
+
+    def test_explicit_line_groups_verified_children_and_preserves_citations(self):
+        body = "Atlas is a range of tools. The Atlas line includes Pro and Mini. Plus works with Atlas."
+        passage = FilingPassage("p1", "Products", body, (body,), ())
+        def item(name, source, quote):
+            return filing_products.FilingProduct(
+                name=name, description="Opis.", kind="product", passage_id="p1", source_id=source,
+                section=passage.section, source_quote=quote,
+            )
+        products = [
+            item("Atlas", "s1", "Atlas is a range of tools."),
+            item("Pro", "s2", "The Atlas line includes Pro and Mini."),
+            item("Plus", "s3", "Plus works with Atlas."),
+        ]
+        result = {p.name: p for p in filing_products._select_products(products, [passage])}
+        self.assertEqual(set(result), {"Atlas", "Plus"})
+        self.assertEqual(result["Atlas"].kind, "product_family")
+        child, = result["Atlas"].variants
+        self.assertEqual((child.name, child.source_id, child.source_quote), ("Pro", "s2", products[1].source_quote))
+
+    def test_raw_material_requires_direct_sales_evidence(self):
+        passage = FilingPassage("p1", "Raw Materials", "", (), ())
+        item = filing_products.FilingProduct(
+            name="Sugar", description="Opis.", kind="product", passage_id="p1", source_id="s1",
+            section=passage.section, source_quote="Sugar is one of our main ingredients.",
+        )
+        self.assertFalse(filing_products._select_products([item], [passage]))
+        sold = item.model_copy(update={"source_quote": "We also sell Sugar to customers."})
+        self.assertEqual(filing_products._select_products([sold], [passage]), (sold,))
+
+    @patch.dict("os.environ", OLLAMA_EMBED_MODEL="test")
+    def test_semantic_passages_supplement_and_never_replace_lexical_hits(self):
+        examples = [FilingPassage(f"p{i}", "Business", str(i), ("sentence",), ()) for i in range(5)]
+        vectors = [[1, 0], [0, 1], [-1, -1], [1, 0], [0, 1], [0.7, 0.7]]
+        with patch.object(product_search, "_embeddings", return_value=vectors):
+            result = product_search.semantic_passages(examples, examples[:1])
+        self.assertEqual(result, examples[2:])
+        with (
+            patch.object(product_search, "_embeddings", side_effect=OSError("offline")),
+            self.assertLogs("workflows.product_search", level="WARNING"),
+        ):
+            self.assertEqual(product_search.semantic_passages(examples, examples[:1]), [])
+
+    def test_header_evidence_is_in_quote_and_cross_references_reach_verifier(self):
+        document = b"""
+            <h2>Item 1. Business</h2><h3>Atlas Pro</h3><p>We offer this platform to retailers.</p>
+            <h3>Services</h3><p>Atlas Pro is also available for schools.</p>
+        """
+        with (
+            patch.object(filing_products, "fetch_filing_document", return_value=document),
+            patch.object(filing_products, "generate_json", side_effect=[
+                ("test", json.dumps({"products": [product("Atlas Pro", "p1")]})),
+                ("test", '{"product_ids":[1]}'),
+            ]) as model,
+        ):
+            item, = filing_products._read_products(FILING)
+        candidate = json.loads(model.call_args.args[0][1]["content"])["candidates"][0]
+        self.assertEqual(candidate["other_mentions"], ["Atlas Pro is also available for schools."])
+        self.assertEqual(item.mention_count, 2)
+        self.assertEqual(item.source_quote, "Atlas Pro\nWe offer this platform to retailers.")
+        self.assertGreater(item.evidence_score, 30)
+
+    def test_dense_catalogue_splits_names_into_requests_and_rejects_inventions(self):
+        names = [f"Suite{i}" for i in range(11)]
+        document = ("<h2>Item 1. Business</h2><h3>Products</h3>We offer " + ", ".join(names) + ".").encode()
+        requests = []
+
+        def response(messages, schema):
+            context = json.loads(messages[1]["content"])
+            if "names" in schema["properties"]:
+                return "test", json.dumps({"names": names + ["Fake", names[0]]})
+            if "product_ids" in schema["properties"]:
+                return "test", json.dumps({"product_ids": [c["id"] for c in context["candidates"]]})
+            requests.append(context["expected_names"])
+            return "test", json.dumps({"products": [product(n, "p1") for n in requests[-1]]})
+
+        with (
+            patch.object(filing_products, "fetch_filing_document", return_value=document),
+            patch.object(filing_products, "generate_json", side_effect=response),
+        ):
+            items = filing_products._read_products(FILING)
+        self.assertEqual([len(r) for r in requests], [5, 5, 1])
+        self.assertCountEqual([item.name for item in items], names)
+
+    def test_preserves_plus_and_ignores_trademarks_in_name_matching(self):
+        self.assertTrue(filing_products._contains_name("Atlas® Pro", "Atlas Pro"))
+        self.assertNotEqual(filing_products._product_key("Atlas+"), filing_products._product_key("Atlas"))
+
     def setUp(self):
         filing_products._read_products.cache_clear()
         self.addCleanup(filing_products._read_products.cache_clear)
@@ -165,7 +309,9 @@ class FilingProductsTests(unittest.TestCase):
                 return "test", json.dumps({"products": candidates[:3]})
             ids = schema["properties"]["product_ids"]["items"]["enum"]
             self.assertEqual(ids, [item["id"] for item in context["candidates"]])
-            self.assertEqual({item["name"] for item in context["candidates"]}, {name for name, _ in examples})
+            self.assertEqual({item["name"] for item in context["candidates"]}, {
+                "AlphaSuite", "Alpha-Suite", "DeltaCare", "RivalSuite",
+            })
             approved = [item["id"] for item in context["candidates"] if item["name"] in {"AlphaSuite", "DeltaCare"}]
             return "test", json.dumps({"product_ids": approved + approved[:1]})
 
@@ -195,6 +341,19 @@ class FilingProductsTests(unittest.TestCase):
         ):
             filing_products._read_products(FILING)
         self.assertEqual(model.call_count, 1)
+
+    def test_expands_short_models_only_when_the_full_name_is_present(self):
+        body = "We manufacture Model 3, Y, S and X. Model Y and Model S are sedans."
+        passage = FilingPassage("p1", "Products", body, (body,), ())
+        names = '{"names":["Model 3","Y","S","X"]}'
+        with patch.object(filing_products, "generate_json", return_value=("test", names)):
+            self.assertEqual(filing_products._discover_names(passage), ("Model 3", "Model Y", "Model S"))
+
+    def test_development_in_a_separate_clause_does_not_remove_current_product(self):
+        text = "We offer Atlas, as well as working to develop Nova."
+        self.assertTrue(filing_products._planned_only("Nova", text))
+        self.assertFalse(filing_products._planned_only("Atlas", text))
+        self.assertTrue(filing_products._planned_only("Nova", "Nova is a robot in development."))
 
     def test_rejects_a_quote_that_includes_an_incomplete_sentence(self):
         document = b"""
@@ -249,6 +408,7 @@ class FilingProductsTests(unittest.TestCase):
         self.assertEqual(report.status, "available")
         self.assertEqual([item.name for item in report.items], ["DeltaCare"])
         self.assertEqual(filing_products._read_products.cache_info().currsize, 0)
+        self.assertTrue(report.partial)
 
     def test_groups_explicit_variants_even_when_their_evidence_differs(self):
         section = "The Claude Model Family"
@@ -327,8 +487,9 @@ class FilingProductsTests(unittest.TestCase):
 
         self.assertEqual(len(verified_overview_ids), 4)
         self.assertEqual({item.name for item in items[:5]}, set(quotes))
-        self.assertEqual(len(items), 6)
-        self.assertEqual(sum(item.source_quote == overview for item in items), 1)
+        self.assertEqual({item.name for item in items}, set(quotes) | set(overview_names))
+        self.assertEqual(len(items), 8)
+        self.assertEqual(sum(item.source_quote == overview for item in items[:6]), 1)
 
     def test_reuses_source_id_when_two_products_cite_the_same_sentences(self):
         document = b"<h2>Item 1. Business</h2><p>We provide AlphaSuite and BravoCare to teams.</p>"
