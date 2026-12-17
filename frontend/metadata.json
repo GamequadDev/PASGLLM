@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix Remix PASGLLM — Analiza spółek giełdowych",
+  "description": "Mockup platformy do analizy fundamentalnej i jakościowej spółek giełdowych z wykorzystaniem LLM i grafu Cytoscape.js (Scenariusz 1).",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
