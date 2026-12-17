@@ -20,7 +20,7 @@ class CompanyDB(Base):
 
     ticker = Column(String(16), primary_key=True, index=True)
     name = Column(String(128), nullable=False)
-    sector = Column(String(64), index=True, nullable=False, default="Nieznany")
+    sector = Column(String(64), index=True, nullable=True, default="Nieznany")
     market = Column(String(16), default="US", index=True)
     exchange = Column(String(64), nullable=True)
     score = Column(Float, default=0.0)
