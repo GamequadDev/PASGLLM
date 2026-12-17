@@ -23,6 +23,7 @@ def init_and_load_graph():
                 CompanyDB(ticker="TSM", name="TSMC", sector="Półprzewodniki", market="US", score=8.8),
                 CompanyDB(ticker="ASML", name="ASML Holding", sector="Półprzewodniki", market="US", score=8.5),
                 CompanyDB(ticker="AMD", name="Advanced Micro Devices", sector="Półprzewodniki", market="US", score=8.4),
+                CompanyDB(ticker="INTC", name="Intel Corporation", sector="Półprzewodniki", market="US", score=6.8),
             ])
             db.add_all([
                 ProductDB(company_ticker="NVDA", name="GPU", revenue_share_pct=85.0),
@@ -32,11 +33,16 @@ def init_and_load_graph():
                 ProductDB(company_ticker="ASML", name="Maszyny EUV", revenue_share_pct=75.0),
                 ProductDB(company_ticker="AMD", name="GPU", revenue_share_pct=70.0),
                 ProductDB(company_ticker="AMD", name="Procesory serwerowe"),
+                ProductDB(company_ticker="INTC", name="Procesory x86", revenue_share_pct=54.0),
+                ProductDB(company_ticker="INTC", name="Usługi Foundry"),
             ])
             db.add_all([
                 RelationDB(source_ticker="ASML", target_ticker="TSM", relation_type="DOSTAWCA", description="Dostarcza systemy litografii EUV"),
                 RelationDB(source_ticker="TSM", target_ticker="NVDA", relation_type="DOSTAWCA", description="Produkuje układy GPU dla NVIDIA"),
                 RelationDB(source_ticker="NVDA", target_ticker="AMD", relation_type="KONKURENT", description="Główny konkurent w segmencie GPU i AI"),
+                RelationDB(source_ticker="ASML", target_ticker="INTC", relation_type="DOSTAWCA", description="Dostarcza maszyny litograficzne EUV/High-NA EUV"),
+                RelationDB(source_ticker="INTC", target_ticker="AMD", relation_type="KONKURENT", description="Główny konkurent na rynku procesorów x86 i serwerowych"),
+                RelationDB(source_ticker="INTC", target_ticker="TSM", relation_type="KONKURENT", description="Konkuruje w segmencie kontraktowej produkcji układów (Foundry)"),
             ])
             db.commit()
 
@@ -93,6 +99,10 @@ def analyze_connections(tickers: List[str] = Query(..., description="Lista ticke
         "connections_analysis": paths,
         "graph": graph.get_subgraph_for_tickers(normalized)
     }
+
+@router.get("/graph")
+def get_full_graph():
+    return graph.get_full_graph()
 
 CACHE_TTL_MINUTES = 60
 @router.get("/company/{ticker}")

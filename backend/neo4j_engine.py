@@ -113,28 +113,55 @@ class Neo4jStockGraph:
         edges_query = """
         MATCH (a:Company)-[r:CONNECTED]->(b:Company)
         WHERE a.ticker IN $tickers AND b.ticker IN $tickers
-        RETURN a.ticker AS source, b.ticker AS target, r.relation_type AS relation_type, r.weight AS weight, r.description AS description
+        RETURN a.ticker AS source,
+               b.ticker AS target,
+               r.relation_type AS relation_type,
+               r.weight AS weight,
+               r.description AS description
         """
         with self.driver.session() as session:
-            node_records = session.run(nodes_query, tickers=tickers)
-            nodes = [
-                {
+            node_records = list(session.run(nodes_query, tickers=tickers))
+            edge_records = list(session.run(edges_query, tickers=tickers))
+        return self._format_cytoscape(node_records, edge_records)
+
+    def get_full_graph(self) -> Dict[str, Any]:
+        nodes_query = "MATCH (c:Company) RETURN c"
+        edges_query = """
+        MATCH (a:Company)-[r:CONNECTED]->(b:Company)
+        RETURN a.ticker AS source,
+               b.ticker AS target,
+               r.relation_type AS relation_type,
+               r.weight AS weight,
+               r.description AS description
+        """
+        with self.driver.session() as session:
+            node_records = list(session.run(nodes_query))
+            edge_records = list(session.run(edges_query))
+        return self._format_cytoscape(node_records, edge_records)
+    
+    def _format_cytoscape(self, node_records, edge_records) -> Dict[str, Any]:
+        nodes = [
+            {
+                "data": {
                     "id": r["c"]["ticker"],
                     "label": r["c"]["name"],
                     "sector": r["c"].get("sector"),
-                    "score": r["c"].get("score")
+                    "score": r["c"].get("score"),
                 }
-                for r in node_records
-            ]
-            edge_records = session.run(edges_query, tickers=tickers)
-            edges = [
-                {
-                    "from": r["source"],
-                    "to": r["target"],
+            }
+            for r in node_records
+        ]
+        edges = [
+            {
+                "data": {
+                    "id": f"{r['source']}_{r['target']}_{r['relation_type']}",
+                    "source": r["source"],
+                    "target": r["target"],
                     "label": r["relation_type"],
                     "weight": r["weight"],
-                    "description": r["description"]
+                    "description": r["description"],
                 }
-                for r in edge_records
-            ]
+            }
+            for r in edge_records
+        ]
         return {"nodes": nodes, "edges": edges}
