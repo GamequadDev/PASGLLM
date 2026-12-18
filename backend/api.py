@@ -19,9 +19,14 @@ from workflows.filing_products import compare_previous_filing, extract_filing_pr
 from workflows.news_sentiment import (
     CompanyNewsAnalysisResponse, classify_news_sentiment, fetch_company_news, translate_news_to_polish,
 )
+from topic_store import TopicStore
+from workflows.product_search import _embeddings
+from workflows.topic_index import IndexResult, index_company
+from workflows.topic_search import TopicSearchResponse, get_expansion, search_topic
 
 router = APIRouter(prefix="/api")
 graph = Neo4jStockGraph()
+topic_store = TopicStore(graph.driver)
 CACHE_TTL_MINUTES = 60
 
 def init_and_load_graph():
@@ -79,13 +84,104 @@ def init_and_load_graph():
 
 init_and_load_graph()
 
+def _run_topic_search(phrase: str, limit: int, min_score: int) -> TopicSearchResponse:
+    phrase = phrase.strip()
+    expansion, source = get_expansion(phrase)
+    db = SessionLocal()
+    try:
+        products: dict[str, list[tuple[str, float | None]]] = {}
+        for product in db.query(ProductDB).all():
+            products.setdefault(product.company_ticker, []).append((product.name, product.revenue_share_pct))
+    finally:
+        db.close()
+    results, model = search_topic(
+        phrase, topic_store, expansion, products=products, embed=_embeddings, limit=limit, min_score=min_score,
+    )
+    return TopicSearchResponse(
+        phrase=phrase,
+        expansion=expansion,
+        expansion_source=source,
+        embed_model=model,
+        semantic_available=model is not None,
+        indexed_companies=sum(c.indexed for c in topic_store.companies()),
+        results=results,
+        graph=graph.get_subgraph_for_tickers([r.ticker for r in results]),
+    )
+
+
+@router.get(
+    "/topic/search",
+    response_model=TopicSearchResponse,
+    tags=["Wyszukiwanie tematyczne"],
+    summary="Spółki powiązane z frazą wraz z oceną siły powiązania",
+)
+def topic_search(
+    phrase: str = Query(..., min_length=2, max_length=120, description="Np. półprzewodniki"),
+    limit: int = Query(default=20, ge=1, le=100),
+    min_score: int = Query(default=15, ge=0, le=100, description="Minimalna ocena powiązania 0-100"),
+) -> TopicSearchResponse:
+    """Przeszukuje zindeksowane opisy działalności z raportów SEC (wektorowo i pełnotekstowo).
+
+    Ocena 0-100 łączy podobieństwo i pokrycie opisu działalności, udział przychodów z pasujących
+    produktów, kod SIC/sektor oraz powiązania w grafie. Spółki trzeba najpierw zindeksować
+    przez `POST /api/topic/index`.
+    """
+    return _run_topic_search(phrase, limit, min_score)
+
+
+def _remember_company(result: IndexResult) -> None:
+    """Keep indexed companies in PostgreSQL so that the graph reload at startup includes them."""
+    db = SessionLocal()
+    try:
+        company = db.get(CompanyDB, result.ticker)
+        sector = (result.sic_description or "Nieznany")[:64]
+        if company is None:
+            db.add(CompanyDB(ticker=result.ticker, name=(result.name or result.ticker)[:128], sector=sector, market="US"))
+        elif not company.sector or company.sector == "Nieznany":
+            company.sector = sector
+        db.commit()
+    finally:
+        db.close()
+
+
+@router.post(
+    "/topic/index",
+    tags=["Wyszukiwanie tematyczne"],
+    summary="Indeksowanie raportów rocznych spółek do wyszukiwania tematycznego",
+)
+def index_topic_companies(
+    tickers: List[str] | None = Query(default=None, description="Np. NVDA,AMD,AAPL. Puste = wszystkie spółki w grafie."),
+    only_missing: bool = Query(default=False, description="Pomiń spółki, które są już zindeksowane."),
+) -> list[IndexResult]:
+    companies = topic_store.companies()
+    indexed = {c.ticker for c in companies if c.indexed}
+    if tickers:
+        symbols = [s.strip().upper() for value in tickers for s in value.split(",") if s.strip()]
+    else:
+        symbols = [c.ticker for c in companies]
+    results = []
+    for symbol in dict.fromkeys(symbols):
+        if only_missing and symbol in indexed:
+            continue
+        result = index_company(symbol, topic_store)
+        if result.status == "indexed":
+            _remember_company(result)
+        results.append(result)
+    return results
+
+
 @router.get("/scenario1/search")
 def search_by_phrase(phrase: str = Query(..., description="Np. półprzewodniki")):
+    topic = _run_topic_search(phrase, limit=50, min_score=15)
+    if topic.results:
+        ranking = [node for r in topic.results if (node := graph.get_company(r.ticker))]
+        return {"phrase": phrase, "ranking": ranking, "results": topic.results, "graph": topic.graph}
     matched_companies = graph.search_and_sort_by_phrase(phrase.strip())
     tickers = [c.ticker for c in matched_companies]
     return {
         "phrase": phrase,
         "ranking": matched_companies,
+        "results": [],
         "graph": graph.get_subgraph_for_tickers(tickers)
     }
 

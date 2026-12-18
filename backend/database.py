@@ -105,6 +105,16 @@ class NewsItemDB(Base):
     company = relationship("CompanyDB", back_populates="news")
 
 
+class TopicExpansionDB(Base):
+    """Cache of phrase expansions produced by the local model for thematic search."""
+    __tablename__ = "topic_expansions"
+
+    phrase_key = Column(String(128), primary_key=True)
+    payload = Column(Text, nullable=False)
+    model = Column(String(64), nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
 def init_db():
     """Tworzenie tabel w PostgreSQL, jeśli jeszcze nie istnieją."""
     Base.metadata.create_all(bind=engine)

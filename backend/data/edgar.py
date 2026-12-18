@@ -93,6 +93,30 @@ def _find_cik(ticker: str) -> int:
     raise EdgarNotFound(f"Ticker {symbol} was not found in SEC EDGAR.")
 
 
+@dataclass(frozen=True)
+class CompanyProfile:
+    cik: str
+    name: str
+    sic: int | None
+    sic_description: str | None
+
+
+def fetch_company_profile(ticker: str) -> CompanyProfile:
+    """Registrant name and Standard Industrial Classification from the submissions metadata."""
+    cik = _find_cik(ticker)
+    data = _get_json(f"{SUBMISSIONS_URL}/CIK{cik:010d}.json", int(time() // 300))
+    try:
+        sic = int(data["sic"]) if str(data.get("sic") or "").strip() else None
+        return CompanyProfile(
+            cik=f"{cik:010d}",
+            name=str(data.get("name") or ticker).strip(),
+            sic=sic,
+            sic_description=str(data.get("sicDescription") or "").strip() or None,
+        )
+    except (TypeError, ValueError) as exc:
+        raise EdgarError("SEC EDGAR returned invalid company metadata.") from exc
+
+
 def _submission_batches(cik: int) -> Iterator[dict]:
     data = _get_json(f"{SUBMISSIONS_URL}/CIK{cik:010d}.json", int(time() // 300))
     try:
