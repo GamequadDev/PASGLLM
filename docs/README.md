@@ -10,14 +10,14 @@
 ## Wykres kołowy
 ![Wykres 2](graf2.png)
 
-##Spółki i ich opisy
+## Spółki i ich opisy
 ![Spółki](spolki PASGLLM.png)
 ![](spolki2PASGLLM.png)
 
-##wykres notowań
-![Wykres](wykres notowan.png)
-![](wykresnotowan.png)
+## wykres notowań
 
-##zestawienie porownawcze
-![Zestawienie](zestawienie porownawcze.png)
-![](zestawienieporownawcze.png)
+![](wykres_notowan.png)
+
+## zestawienie porownawcze
+
+![](zestawienie_porownawcze.png)
