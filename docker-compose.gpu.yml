@@ -1,3 +1,8 @@
 services:
+  backend:
+    gpus: all
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: utility
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-auto}
   ollama:
     gpus: all
