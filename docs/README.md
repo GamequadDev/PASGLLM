@@ -13,3 +13,11 @@
 ##Spółki i ich opisy
 ![Spółki](spolki PASGLLM.png)
 ![](spolki2PASGLLM.png)
+
+##wykres notowań
+![Wykres](wykres notowan.png)
+![](wykresnotowan.png)
+
+##zestawienie porownawcze
+![Zestawienie](zestawienie porownawcze.png)
+![](zestawienieporownawcze.png)
