@@ -68,6 +68,30 @@ class AutomaticModelTests(unittest.TestCase):
         self.gpu.assert_not_called()
         self.http.assert_called_once()
 
+    def test_timeout_identifies_stage_without_logging_report_text(self):
+        os.environ["OLLAMA_MODEL"] = "test"
+        for error in (TimeoutError(), URLError(TimeoutError())):
+            self.http.side_effect = error
+            with (
+                self.assertLogs("local_model", level="WARNING") as logs,
+                self.assertRaises(local_model.LocalModelTimeout),
+            ):
+                local_model.generate_json([{"role": "user", "content": "secret"}], {"title": "ProductCandidates"})
+            self.assertIn("stage=ProductCandidates", logs.output[0])
+            self.assertIn("input_chars=6", logs.output[0])
+            self.assertNotIn("secret", logs.output[0])
+
+    def test_slow_query_logs_loading_time_and_token_counts(self):
+        os.environ["OLLAMA_MODEL"] = "test"
+        self.http.return_value = response({
+            "done": True, "message": {"content": "{}"}, "load_duration": 32_000_000_000,
+            "prompt_eval_count": 825, "eval_count": 64,
+        })
+        with patch("local_model.monotonic", side_effect=[2, 36]), self.assertLogs("local_model") as logs:
+            local_model.generate_json([], {"title": "VerifiedProducts"})
+        self.assertIn("stage=VerifiedProducts", logs.output[0])
+        self.assertIn("elapsed=34.0s load=32.0s input_tokens=825 output_tokens=64", logs.output[0])
+
     def test_failed_pull_can_be_retried(self):
         self.http.side_effect = [
             response({"models": []}), URLError("offline"),

@@ -8,6 +8,7 @@ import subprocess
 from functools import lru_cache
 from http.client import HTTPException as HTTPProtocolError
 from threading import Lock
+from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -101,6 +102,8 @@ def generate_json(
         method="POST",
     )
 
+    stage = schema.get("title", "JSON")
+    started = monotonic()
     try:
         with urlopen(request, timeout=timeout) as response:
             result = json.load(response)
@@ -111,11 +114,13 @@ def generate_json(
         if exc.code == 503:
             raise LocalModelUnavailable("Ollama is temporarily unavailable.") from exc
         raise LocalModelResponseError(f"Ollama returned HTTP {exc.code}.") from exc
-    except URLError as exc:
-        if isinstance(exc.reason, TimeoutError):
-            raise LocalModelTimeout("Ollama request timed out.") from exc
-        raise LocalModelUnavailable("Could not connect to Ollama.") from exc
-    except TimeoutError as exc:
+    except (URLError, TimeoutError) as exc:
+        if isinstance(exc, URLError) and not isinstance(exc.reason, TimeoutError):
+            raise LocalModelUnavailable("Could not connect to Ollama.") from exc
+        logger.warning(
+            "Ollama timeout model=%s stage=%s elapsed=%.1fs input_chars=%d",
+            model, stage, monotonic() - started, sum(len(message["content"]) for message in messages),
+        )
         raise LocalModelTimeout("Ollama request timed out.") from exc
     except OSError as exc:
         raise LocalModelUnavailable("Connection to Ollama was lost.") from exc
@@ -128,6 +133,14 @@ def generate_json(
         raise LocalModelResponseError("Ollama returned no analysis.") from exc
     if result.get("done") is not True or not isinstance(content, str) or not content.strip():
         raise LocalModelResponseError("Ollama returned an incomplete analysis.")
+    elapsed = monotonic() - started
+    load_ns = result.get("load_duration")
+    logger.log(
+        logging.WARNING if elapsed >= 30 else logging.DEBUG,
+        "Ollama model=%s stage=%s elapsed=%.1fs load=%s input_tokens=%s output_tokens=%s",
+        model, stage, elapsed, f"{load_ns / 1e9:.1f}s" if isinstance(load_ns, int) else "unknown",
+        result.get("prompt_eval_count"), result.get("eval_count"),
+    )
     if result.get("done_reason") == "length":
         raise LocalModelResponseError("Ollama reached the analysis output limit.")
     return model, content
