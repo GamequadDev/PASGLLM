@@ -75,19 +75,24 @@ def _automatic_model(base_url: str) -> str:
     return model
 
 
+def configured_model() -> str:
+    model = os.getenv("OLLAMA_MODEL", DEFAULT_MODEL)
+    if model == "auto":
+        return _automatic_model(os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/"))
+    return model
+
+
 def generate_json(
     messages: list[dict[str, str]], schema: dict, *, max_output_tokens: int = 768,
 ) -> tuple[str, str]:
     base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
-    model = os.getenv("OLLAMA_MODEL", DEFAULT_MODEL)
     try:
         timeout = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "120"))
     except ValueError as exc:
         raise LocalModelUnavailable("OLLAMA_TIMEOUT_SECONDS must be a positive number.") from exc
     if not math.isfinite(timeout) or timeout <= 0:
         raise LocalModelUnavailable("OLLAMA_TIMEOUT_SECONDS must be a positive number.")
-    if model == "auto":
-        model = _automatic_model(base_url)
+    model = configured_model()
     request = Request(
         f"{base_url}/api/chat",
         data=json.dumps({

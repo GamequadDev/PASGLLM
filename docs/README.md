@@ -1,6 +1,11 @@
 
 # Podgląd projektu
 
+## Raporty SEC i relacje
+
+W [Swaggerze](http://127.0.0.1:8000/docs) wybierz sekcję **Relacje** lub **Analiza spółki**.
+Instrukcje i przykłady znajdziesz w [analizie relacji](relacje.md) oraz [analizie produktów](produkty.md).
+
 ## Uruchomienie z kartą NVIDIA
 
 W katalogu `PASGLLM` uruchom w PowerShellu

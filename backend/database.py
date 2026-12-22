@@ -1,7 +1,7 @@
 import os
 from datetime import datetime, timezone
 from sqlalchemy import (
-    create_engine, Column, Integer, String, Float, Text, DateTime, ForeignKey, UniqueConstraint
+    create_engine, Column, Integer, String, Float, Text, DateTime, ForeignKey, UniqueConstraint, JSON
 )
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker
 
@@ -103,6 +103,26 @@ class NewsItemDB(Base):
     weight = Column(Float, default=0.5)
 
     company = relationship("CompanyDB", back_populates="news")
+
+
+class LatestFilingDB(Base):
+    """Short-lived ticker lookup. Completed artifacts are keyed by immutable accession instead."""
+    __tablename__ = "latest_filings"
+
+    ticker = Column(String(16), primary_key=True)
+    payload = Column(JSON, nullable=False)
+    checked_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class FilingArtifactDB(Base):
+    """Immutable filing, parser version and analysis settings identify a reusable result."""
+    __tablename__ = "filing_artifacts"
+
+    accession = Column(String(32), primary_key=True)
+    kind = Column(String(32), primary_key=True)
+    version = Column(Text, primary_key=True)
+    payload = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
 class TopicExpansionDB(Base):

@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError
 
 from data.edgar import CompanyFiling
 from data.market_data import fetch_stock_data
+from filing_store import filings
 from local_model import LocalModelResponseError, generate_json
 from workflows.filing_products import (
     FILING_SOURCE_ID, SUMMARY_PRODUCTS, FilingProduct, FilingProducts, ProductComparison, ProductStatus,
@@ -66,6 +67,7 @@ class CompanyProductsAnalysisResponse(BaseModel):
 
 class CompanyReportState(TypedDict):
     ticker: str
+    fast: NotRequired[bool]
     market_data: NotRequired[dict]
     news_status: NotRequired[NewsStatus]
     news: NotRequired[list[NewsArticle]]
@@ -110,7 +112,9 @@ def analyze_news_sentiment(state: CompanyReportState) -> dict:
 
 
 def fetch_company_products(state: CompanyReportState) -> dict:
-    return {"filing_products": extract_filing_products(state["market_data"]["symbol"])}
+    return {"filing_products": extract_filing_products(
+        state["market_data"]["symbol"], store=filings, fast=state.get("fast", False),
+    )}
 
 
 def filing_analysis_sources(filing_products: FilingProducts) -> list[AnalysisSource]:

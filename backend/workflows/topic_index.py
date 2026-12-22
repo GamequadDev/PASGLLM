@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from http.client import HTTPException
 from typing import Literal
 
-from data.edgar import EdgarError, EdgarNotFound, fetch_company_profile, fetch_filing_document, find_business_filing
-from data.filing_text import filing_passages
+from data.edgar import EdgarError, EdgarNotFound, fetch_company_profile
+from filing_store import filings
 from topic_store import StoredChunk, TopicStore
 from workflows.product_search import _embeddings
 
@@ -43,11 +43,11 @@ def index_company(ticker: str, store: TopicStore, model: str | None = None) -> I
     model = model or topic_embed_model()
     try:
         profile = fetch_company_profile(symbol)
-        filing = find_business_filing(symbol)
+        filing = filings.latest(symbol)
         if filing is None:
             return IndexResult(symbol, "not_found", profile.name, profile.sic, profile.sic_description,
                                detail="No annual report or prospectus in SEC EDGAR.")
-        document = fetch_filing_document(filing)
+        document = filings.document(filing)
     except EdgarNotFound as exc:
         return IndexResult(symbol, "not_found", detail=str(exc))
     except EdgarError as exc:
@@ -55,7 +55,7 @@ def index_company(ticker: str, store: TopicStore, model: str | None = None) -> I
 
     seen = set()
     passages = []
-    for passage in filing_passages(document, filing.form):
+    for passage in document.topics:
         if passage.text not in seen and len(passage.text) >= 80:
             seen.add(passage.text)
             passages.append(passage)

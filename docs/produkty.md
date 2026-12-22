@@ -18,11 +18,15 @@ Opcjonalne `compare_previous=true` uruchamia również analizę poprzedniego rap
 
 Parser przegląda cały dokument lokalnie. Do Ollamy trafiają wybrane fragmenty opisu działalności oraz powiązanych sekcji, tabel i list. Długość katalogu produktów ma więc większe znaczenie dla liczby zapytań niż sama liczba stron. W pierwszym pomiarze pozostaw `compare_previous=false`, żeby mierzyć jeden raport.
 
-Zwykłe zapytanie obejmuje do trzech fragmentów po 1250 znaków. W katalogach model najpierw wyszukuje nazwy. Jeśli w jednym zdaniu pojawiają się co najmniej cztery pełne nazwy, backend przekazuje do dziesięciu nazw naraz. Model może zwrócić jeden opis dla kilku produktów o tym samym zastosowaniu, rodzaju i cytacie. Backend sprawdza każdą nazwę w tekście źródłowym i nadaje jej osobny identyfikator. Przy skrótowych wyliczeniach bez pełnych nazw i przy błędzie formatu grupy backend korzysta z osobnych opisów w partiach do pięciu pozycji.
+Analiza produktów dzieli tekst na fragmenty do 1800 znaków. Podział używany przez indeks tematyczny pozostaje bez zmian. Backend łączy do pięciu fragmentów w jednym zapytaniu i sprawdza rozmiar danych po zapisaniu ich w JSON. Jeśli dołączenie kolejnego fragmentu przekroczyłoby 5600 znaków, trafia on w całości do następnego zapytania.
+
+Model może zwrócić do dziewięciu osobnych opisów. W rozbudowanych katalogach najpierw wyszukuje nazwy. Jeśli jedno zdanie zawiera co najmniej cztery pełne nazwy, backend przekazuje do 16 nazw naraz. Model może zwrócić jeden opis dla kilku produktów o tym samym zastosowaniu, rodzaju i cytacie. Backend sprawdza każdą nazwę w tekście źródłowym. Po błędzie formatu grupy ponawia ekstrakcję w partiach do pięciu osobnych opisów.
 
 Nazwy dostawców i lokalizacje fabryk mogą przypominać katalog. Sekcje produkcji i marketingu bez oznak oferty trafiają do zwykłej analizy. Fragmenty dotyczące surowców i dostawców bez informacji o bezpośredniej sprzedaży nie wymagają zapytania do modelu. Nadal mogą posłużyć do sprawdzenia innych wzmianek o produkcie.
 
-Weryfikacja obejmuje do ośmiu propozycji i przenosi całe pozycje do kolejnego zapytania, jeśli dane przekraczają 6000 znaków. To przybliżony budżet danych, niezależny od limitu 4096 tokenów kontekstu. Pojedynczy dowód pozostaje w całości. Pełny schemat JSON trafia do pola `format` w żądaniu Ollamy.
+Przed wywołaniem modelu backend odfiltrowuje m.in. listy funkcji platformy, opisy zakupów i sekcje o kulturze firmy, jeśli brakuje w nich oznak oferty. Przy ponownej analizie pominiętych nazw z list łączy kilka fragmentów w jedno zapytanie. Reguły są heurystyczne i mogą pominąć ofertę opisaną w nietypowy sposób.
+
+Przed weryfikacją backend usuwa identyczne propozycje oraz odrzuca m.in. zapowiedzi przyszłego rozszerzenia dostępu. Model weryfikuje do 14 propozycji jednocześnie. Identyczny cytat z tego samego fragmentu otrzymuje raz, a kolejne pozycje odwołują się do niego przez `quote_from_id`. Każdy produkt wymaga osobnego zatwierdzenia. W odpowiedzi API każdy zachowuje pełny cytat. Jeśli dane przekraczają 6000 znaków, backend przenosi całe pozycje do kolejnego zapytania. Limity znaków to przybliżenie, a model ma kontekst 4096 tokenów.
 
 Żeby znaleźć wolny etap, podczas analizy uruchom w katalogu projektu
 
@@ -34,7 +38,22 @@ Backend ostrzega o wywołaniach trwających co najmniej 30 sekund oraz o przekro
 
 Po błędzie HTTP 504 ponów to samo żądanie bez restartowania backendu. Proces przechowuje ukończone etapy dla maksymalnie czterech przerwanych raportów. Wznawianie dotyczy identycznych danych wejściowych, w tym zdań, cytatów i identyfikatorów. Etap, który przekroczył limit, uruchomi się ponownie. Backend nie zapisuje przerwanego raportu jako kompletnego. Zmiana procesu, restart lub usunięcie najstarszych wpisów z pamięci może wymagać ponownego wykonania pracy.
 
-Pełny wynik analizy raportu może być już w pamięci backendu. Do porównań używaj tych samych raportów i modelu, z pustą pamięcią wyników backendu i rozgrzanym modelem. Pierwsze uruchomienie Ollamy mierz osobno.
+### Tryb szybki i ponowne użycie wyników
+
+Przy `fast=true` model zbiera najpierw same nazwy, a backend szuka ich w zdaniach, odrzuca m.in. formaty plików i nazwy kanałów dystrybucji oraz wybiera po jednym cytacie na znormalizowaną nazwę. Model weryfikuje i opisuje do 12 propozycji naraz. Po osiągnięciu limitu 48 nazw w jednej partii backend przechodzi do analizy szczegółowej. Tryb szybki może pominąć warianty i zwrócić więcej nazw podobnych lub ogólnych. Nie ustala warunków dostępności. Do analizy szczegółowej pozostaw domyślne `fast=false`.
+
+PostgreSQL przechowuje pełne wyniki osobno dla obu trybów, raportów, konfiguracji modeli i wersji algorytmu. Restart kontenera zachowuje te dane. Odpowiedź częściowa lub błąd nie zastępuje udanej analizy. Parametr `force_refresh=true` ponawia obliczenia z przygotowanego dokumentu. Przy `compare_previous=true` te same opcje dotyczą także drugiego raportu.
+
+Do porównań używaj tego samego raportu i rozgrzanego modelu. Czas obsługi backend zwraca w nagłówku `X-Response-Time`.
+
+```powershell
+$url = 'http://127.0.0.1:8000/api/company/NVDA/products/analysis'
+foreach ($tryb in 'false','true') {
+    $r = Invoke-WebRequest -Method Post -Uri "${url}?fast=$tryb&force_refresh=true"
+    $r.Headers['X-Response-Time']
+    ($r.Content | ConvertFrom-Json).products.name
+}
+```
 
 ## Opcjonalne wyszukiwanie semantyczne
 

@@ -4,7 +4,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from data.edgar import CompanyFiling
-from data.filing_text import PASSAGE_CHARS, FilingPassage, business_passages
+from data.filing_text import PASSAGE_CHARS, FilingPassage, business_passages, filing_passages
 from local_model import LocalModelResponseError, LocalModelTimeout
 from workflows import filing_products, product_search
 
@@ -44,6 +44,15 @@ def positioned_line(text, top, left=72, weight="normal"):
 
 
 class BusinessPassagesTests(unittest.TestCase):
+    def test_longer_product_passages_leave_topic_index_boundaries_unchanged(self):
+        sentences = ["We sell Alpha."] + ["We offer " + ("equipment " * 47) + "to hospitals."] * 3
+        document = ("<h2>Item 1. Business</h2><p>" + " ".join(sentences) + "</p>").encode()
+        indexed = filing_passages(document, "10-K")
+        products = filing_passages(document, "10-K", max_chars=filing_products.PRODUCT_PASSAGE_CHARS)
+        self.assertEqual(len(indexed), 2)
+        self.assertEqual(len(products), 1)
+        self.assertEqual(list(products[0].sentences), sentences)
+
     def test_retains_entire_catalogue_and_semicolon_lists(self):
         body = "".join(f"<li>Atlas {i}: A platform for shops;</li>" for i in range(18))
         document = f"<h2>Item 1. Business</h2><h3>Products</h3><ul>{body}</ul>".encode()
@@ -251,7 +260,7 @@ class FilingProductsTests(unittest.TestCase):
         self.assertGreater(item.evidence_score, 30)
 
     def test_dense_catalogue_splits_names_into_requests_and_rejects_inventions(self):
-        names = [f"Suite{i}" for i in range(11)]
+        names = [f"Suite{i}" for i in range(filing_products.CATALOGUE_BATCH_SIZE + 1)]
         document = ("<h2>Item 1. Business</h2><h3>Products</h3>We offer " + ", ".join(names) + ".").encode()
         requests = []
 
@@ -271,9 +280,94 @@ class FilingProductsTests(unittest.TestCase):
             patch.object(filing_products, "generate_json", side_effect=response),
         ):
             items = filing_products._read_products(FILING)
-        self.assertEqual([len(r) for r in requests], [10, 1])
+        self.assertEqual([len(r) for r in requests], [filing_products.CATALOGUE_BATCH_SIZE, 1])
         self.assertCountEqual([item.name for item in items], names)
         self.assertTrue(all(item.source_id == items[0].source_id for item in items))
+
+    def test_pack_by_serialized_size_and_preserve_every_passage_and_name(self):
+        requests = []
+        for i in range(8):
+            text = "a" * (1700 if i < 3 else 40)
+            passage = FilingPassage(f"p{i+1}", "Products", text, (text,), ())
+            requests.append((passage, (f"Item{i}", f"Suite{i}")))
+        packed = list(filing_products._extraction_batches(requests))
+        self.assertEqual([p for group, _ in packed for p in group], [p for p, _ in requests])
+        self.assertEqual([n for _, group in packed for n in group], [n for _, names in requests for n in names])
+        for group, names in packed:
+            data = filing_products._prompt_data(filing_products._extraction_context(group, names))
+            self.assertLessEqual(len(data), filing_products.EXTRACTION_DATA_CHARS)
+            self.assertLessEqual(len(group), filing_products.BATCH_SIZE)
+            self.assertLessEqual(len(names), filing_products.MAX_BATCH_PRODUCTS)
+
+    def test_skip_procurement_and_feature_lists_unless_the_company_offers_them(self):
+        def passage(index, text):
+            label = (text[1:].split(".")[0],) if text.startswith("•") else ()
+            return FilingPassage(f"p{index}", "Our Platform", text, (text if label else None,), label)
+
+        corpus = [
+            passage(1, "Platform Features"),
+            passage(2, "•Alpha. Users can change their preferences."),
+            passage(3, "•Beta. We offer Beta to developers."),
+            passage(4, "Other Services"),
+            passage(5, "•Gamma. Retailer billing software."),
+            passage(6, "•Delta. We procure Delta from an outside vendor."),
+            passage(7, "•Omega. We purchase inputs and we sell Omega."),
+        ]
+        features = filing_products._feature_lists(corpus)
+        selected = [p.id for p in corpus[1:] if filing_products._possible_offer(p, features)]
+        self.assertEqual(selected, ["p3", "p5", "p7"])
+
+    def test_rule_checks_before_verification_keep_unique_supported_evidence(self):
+        def evidence(name, text):
+            passage = FilingPassage("p1", "Products", text, (text,), ())
+            candidate = filing_products.ProductCandidate(**product(name, "p1"))
+            return filing_products.ProductEvidence(candidate, passage, text)
+
+        valid = evidence("Atlas", "We offer Atlas to hospitals.")
+        future = evidence("Nova", "We will provide expanded access to Nova.")
+        with patch.object(filing_products, "generate_json", return_value=("test", '{"product_ids":[1]}')) as model:
+            result = filing_products._verify_products([future, valid, valid], [], filing_products._FilingBatches())
+        model.assert_called_once()
+        rows = json.loads(model.call_args.args[0][1]["content"])["candidates"]
+        self.assertEqual([row["name"] for row in rows], ["Atlas"])
+        self.assertEqual([item.name for item in result], ["Atlas"])
+
+    def test_reporting_terms_do_not_displace_brands(self):
+        text = '“Company Trademark Drinks” means drinks sold under our brands, including Alpha and Beta.'
+        passage = FilingPassage("p1", "Products", text, (text,), ())
+        names = ["Company Trademark Drinks", "Alpha", "Beta"]
+        with patch.object(filing_products, "generate_json", return_value=("test", json.dumps({"names": names}))):
+            self.assertEqual(filing_products._discover_names(passage), ("Alpha", "Beta"))
+
+    def test_batched_retries_split_after_truncation_and_keep_original_citations(self):
+        names = ["Atlas", "Bravo", "Charlie", "Delta", "Echo"]
+        rows = "".join(f"<li>{name}. We offer this product to retailers.</li>" for name in names)
+        document = f"<h2>Item 1. Business</h2><h3>Products</h3><ul>{rows}</ul>".encode()
+        requests = []
+
+        def respond(messages, schema):
+            data = json.loads(messages[1]["content"])
+            if "product_ids" in schema["properties"]:
+                return "test", json.dumps({"product_ids": [c["id"] for c in data["candidates"]]})
+            expected = data["expected_names"]
+            requests.append(expected)
+            if not expected:
+                return "test", '{"products":[]}'
+            if len(expected) == 5:
+                raise LocalModelResponseError("Ollama reached the analysis output limit.")
+            self.assertEqual(expected, [p["listed_products"][0] for p in data["passages"]])
+            return "test", json.dumps({"products": [
+                product(p["listed_products"][0], p["id"]) for p in data["passages"]
+            ]})
+
+        with (
+            patch.object(filing_products, "fetch_filing_document", return_value=document),
+            patch.object(filing_products, "generate_json", side_effect=respond),
+        ):
+            products = filing_products._read_products(FILING)
+        self.assertEqual(requests, [[], names, names[:2], names[2:]])
+        self.assertCountEqual([p.name for p in products], names)
+        self.assertTrue(all(p.source_quote.startswith(p.name) for p in products))
 
     def test_grouped_names_require_individual_evidence(self):
         sentences = ("We offer Alpha to retailers.", "We also sell Bravo to retailers.")
@@ -410,17 +504,17 @@ class FilingProductsTests(unittest.TestCase):
         self.addCleanup(filing_products._interrupted.clear)
 
     def test_timeout_resumes_only_completed_batches_of_the_same_filing(self):
-        names = [f"Suite{i}" for i in range(12)]
+        names = [f"Suite{i}" for i in range(17)]
         document = ("<h2>Item 1. Business</h2><h3>Products</h3>We offer " + ", ".join(names) + ".").encode()
         with (
             patch.object(filing_products, "fetch_filing_document", return_value=document),
             patch.object(filing_products, "generate_json", side_effect=[
                 ("test", json.dumps({"names": names})),
-                ("test", json.dumps({"products": [catalogue(names[:10])]})),
-                ("test", json.dumps({"products": [catalogue(names[10:])]})),
-                ("test", '{"product_ids":[1,2,3,4,5,6,7,8]}'),
+                ("test", json.dumps({"products": [catalogue(names[:16])]})),
+                ("test", json.dumps({"products": [catalogue(names[16:])]})),
+                ("test", json.dumps({"product_ids": list(range(1, 15))})),
                 LocalModelTimeout("timed out"),
-                ("test", '{"product_ids":[9,10,11,12]}'),
+                ("test", '{"product_ids":[15,16,17]}'),
             ]) as model,
         ):
             with self.assertRaises(LocalModelTimeout):
@@ -478,11 +572,12 @@ class FilingProductsTests(unittest.TestCase):
                     for name, quote in examples
                     if quote == sentence
                 ]
-                return "test", json.dumps({"products": candidates[:3]})
+                self.assertNotIn("RivalSuite", messages[1]["content"])
+                return "test", json.dumps({"products": candidates})
             ids = schema["properties"]["product_ids"]["items"]["enum"]
             self.assertEqual(ids, [item["id"] for item in context["candidates"]])
             self.assertEqual({item["name"] for item in context["candidates"]}, {
-                "AlphaSuite", "Alpha-Suite", "DeltaCare", "RivalSuite",
+                "AlphaSuite", "Alpha-Suite", "DeltaCare",
             })
             approved = [item["id"] for item in context["candidates"] if item["name"] in {"AlphaSuite", "DeltaCare"}]
             return "test", json.dumps({"product_ids": approved + approved[:1]})
@@ -493,7 +588,7 @@ class FilingProductsTests(unittest.TestCase):
         ):
             result = filing_products._read_products(FILING)
 
-        self.assertEqual(model.call_count, 3)
+        self.assertEqual(model.call_count, 2)
         self.assertEqual([item.name for item in result], ["AlphaSuite", "DeltaCare"])
         self.assertEqual(len({item.source_id for item in result}), 2)
         self.assertEqual(result[0].section, "Cloud Services")
@@ -569,6 +664,7 @@ class FilingProductsTests(unittest.TestCase):
             ("test", '{"product_ids": [1, 999]}'),
         ]
         with (
+            patch.object(filing_products, "BATCH_SIZE", 3),
             patch.object(filing_products, "find_business_filing", return_value=FILING),
             patch.object(filing_products, "fetch_filing_document", return_value=document),
             patch.object(filing_products, "generate_json", side_effect=replies),
@@ -637,8 +733,10 @@ class FilingProductsTests(unittest.TestCase):
         def response(messages, schema):
             context = json.loads(messages[1]["content"])
             if "product_ids" in schema["properties"]:
+                sources = {item["id"]: item["source_quote"] for item in context["candidates"] if "source_quote" in item}
                 verified_overview_ids.extend(
-                    item["id"] for item in context["candidates"] if item["source_quote"] == overview
+                    item["id"] for item in context["candidates"]
+                    if sources[item.get("quote_from_id", item["id"])] == overview
                 )
                 return "test", json.dumps({"product_ids": [item["id"] for item in context["candidates"]]})
 

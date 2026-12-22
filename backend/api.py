@@ -2,9 +2,14 @@ from datetime import datetime, timedelta, timezone
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, model_serializer
 from sqlalchemy.orm import Session
 
-from data.edgar import CompanyFiling, EdgarError, EdgarNotFound, download_annual_filing, fetch_annual_filings
+from data.edgar import (
+    CompanyFiling, EdgarError, EdgarNotFound, download_annual_filing, fetch_annual_filings,
+    fetch_company_profile,
+)
+from filing_store import filings
 from data.market_data import fetch_stock_data, fetch_stock_identity, MarketDataError
 from database import (
     CompanyDB, MarketSnapshotDB, ProductDB, QuarterlyFinancialDB, RelationDB, SessionLocal, get_db, init_db,
@@ -21,6 +26,7 @@ from workflows.news_sentiment import (
 )
 from topic_store import TopicStore
 from workflows.product_search import _embeddings
+from workflows.relationships import RelationAnalysis, RelationType, SavedRelations, Scope, analyze
 from workflows.topic_index import IndexResult, index_company
 from workflows.topic_search import TopicSearchResponse, get_expansion, search_topic
 
@@ -186,15 +192,16 @@ def search_by_phrase(phrase: str = Query(..., description="Np. półprzewodniki"
     }
 
 @router.get("/scenario2/connections")
-def analyze_connections(tickers: List[str] = Query(..., description="Lista tickerów USA, np. ASML, NVDA")):
-    normalized = [t.strip().upper() for t in tickers]
+def analyze_connections(
+    tickers: List[str] = Query(..., description="Lista tickerów USA, np. ASML, NVDA"),
+    directed: bool = False, relation_type: RelationType | None = None,
+):
+    """Przy directed=true szukaj od pierwszej spółki do drugiej. Konkurencja i partnerstwa są symetryczne."""
+    normalized = [t.strip().upper().replace(".", "-") for t in tickers]
     paths = []
     for i in range(len(normalized)):
         for j in range(i + 1, len(normalized)):
-            path = (
-                graph.find_connection_path(normalized[i], normalized[j])
-                or graph.find_connection_path(normalized[j], normalized[i])
-            )
+            path = graph.find_connection_path(normalized[i], normalized[j], directed=directed, relation_type=relation_type)
             paths.append({
                 "from": normalized[i],
                 "to": normalized[j],
@@ -204,7 +211,9 @@ def analyze_connections(tickers: List[str] = Query(..., description="Lista ticke
     return {
         "requested_tickers": normalized,
         "connections_analysis": paths,
-        "graph": graph.get_subgraph_for_tickers(normalized)
+        "graph": graph.get_subgraph_for_tickers(list(dict.fromkeys(
+            normalized + [t for row in paths for t in row["path"]]
+        )))
     }
 
 @router.get("/graph")
@@ -396,15 +405,22 @@ def analyze_company_news(ticker: str) -> CompanyNewsAnalysisResponse:
         504: {"description": "Model lokalny przekroczył limit czasu."},
     },
 )
-def analyze_company_products(ticker: str, compare_previous: bool = False) -> CompanyProductsAnalysisResponse:
-    """Opcjonalnie porównaj nazwy z poprzednim raportem. Brak wzmianki nie oznacza wycofania produktu."""
+def analyze_company_products(
+    ticker: str, compare_previous: bool = False, force_refresh: bool = False, fast: bool = False,
+) -> CompanyProductsAnalysisResponse:
+    """fast=true łączy opis z weryfikacją i może pominąć warianty. force_refresh ponawia analizę.
+
+    Opcjonalnie porównaj nazwy z poprzednim raportem. Brak wzmianki nie oznacza wycofania produktu.
+    """
     symbol = ticker.strip().upper().replace(".", "-")
     if not symbol:
         raise HTTPException(status_code=400, detail="A ticker is required.")
 
     try:
-        result = extract_filing_products(symbol)
-        comparison = compare_previous_filing(symbol, result) if compare_previous else None
+        result = extract_filing_products(symbol, store=filings, refresh=force_refresh, fast=fast)
+        comparison = compare_previous_filing(
+            symbol, result, store=filings, refresh=force_refresh, fast=fast,
+        ) if compare_previous else None
     except LocalModelUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except LocalModelTimeout as exc:
@@ -421,16 +437,107 @@ def analyze_company_products(ticker: str, compare_previous: bool = False) -> Com
     )
 
 
+def _symbol(ticker: str) -> str:
+    symbol = ticker.strip().upper().replace(".", "-")
+    if not symbol:
+        raise HTTPException(400, "A ticker is required.")
+    return symbol
+
+
+def _relations(
+    symbol: str, scope: Scope, include_inferred: bool = False, refresh: bool = False,
+    filing: CompanyFiling | None = None,
+) -> RelationAnalysis:
+    try:
+        filing = filing or filings.latest(symbol, refresh=refresh)
+        if not filing:
+            raise HTTPException(404, "Brak raportu SEC dla spółki.")
+        companies = {c.ticker: c.name for c in topic_store.companies()}
+        if symbol not in companies:
+            companies[symbol] = fetch_company_profile(symbol).name
+        result = analyze(symbol, filing, scope, companies, filings, refresh)
+        graph.publish_relations(result, scope, companies[symbol])
+        if scope == "competitors" and include_inferred:
+            excluded = [r.target for r in result.relations]
+            result.relations.extend(graph.similar_companies(symbol, excluded))
+        return result
+    except EdgarNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except EdgarError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@router.post("/company/{ticker}/competitors/analysis", tags=["Relacje"],
+             summary="Konkurenci wymienieni w raporcie SEC i opcjonalnie podobne spółki")
+def analyze_competitors(ticker: str, include_inferred: bool = False, force_refresh: bool = False) -> RelationAnalysis:
+    """Porównaj z katalogiem spółek w grafie. Tylko jawne relacje są zapisywane jako krawędzie."""
+    return _relations(_symbol(ticker), "competitors", include_inferred, force_refresh)
+
+
+@router.post("/company/{ticker}/dependencies/analysis", tags=["Relacje"],
+             summary="Dostawcy, klienci, partnerzy i zależności kapitałowe z raportu SEC")
+def analyze_dependencies(ticker: str, force_refresh: bool = False) -> RelationAnalysis:
+    """Kierunek source → target oznacza np. dostawcę i odbiorcę. Zakres obejmuje spółki znane w grafie."""
+    return _relations(_symbol(ticker), "dependencies", refresh=force_refresh)
+
+
+@router.get("/company/{ticker}/relations", tags=["Relacje"], summary="Zapisane powiązania przychodzące i wychodzące")
+def saved_relations(ticker: str) -> SavedRelations:
+    symbol = _symbol(ticker)
+    if graph.get_company(symbol) is None:
+        raise HTTPException(404, "Brak spółki w grafie.")
+    return SavedRelations(ticker=symbol, relations=graph.saved_relations(symbol))
+
+
+class SelectedAnalysis(BaseModel):
+    ticker: str
+    products: CompanyProductsAnalysisResponse | None = None
+    competitors: RelationAnalysis | None = None
+    dependencies: RelationAnalysis | None = None
+    news: CompanyNewsAnalysisResponse | None = None
+    market: dict | None = None
+
+    @model_serializer(mode="wrap")
+    def selected_only(self, handler):
+        return {key: value for key, value in handler(self).items() if value is not None}
+
+
 @router.post(
     "/company/{ticker}/analysis",
-    response_model=CompanyAnalysisResponse,
+    response_model=CompanyAnalysisResponse | SelectedAnalysis,
     tags=["Analiza spółki"],
     summary="Pełna analiza spółki",
     responses={502: {"description": "Market data or local model response error."}},
 )
-def generate_company_report(ticker: str) -> CompanyAnalysisResponse:
+def generate_company_report(
+    ticker: str,
+    include: str | None = Query(None, description="Sekcje oddzielone przecinkiem, np. products,competitors,dependencies,news,market"),
+    include_inferred: bool = False,
+    fast: bool = False,
+) -> CompanyAnalysisResponse | SelectedAnalysis:
+    """Bez include generuje dotychczasowe podsumowanie. Z include wykonuje tylko wskazane analizy."""
     try:
-        return company_report_workflow.invoke({"ticker": ticker})["report"]
+        if include is not None:
+            symbol = _symbol(ticker)
+            sections = {s.strip().lower() for s in include.split(",")}
+            allowed = {"products", "competitors", "dependencies", "news", "market"}
+            if not sections <= allowed:
+                raise HTTPException(422, "Dostępne sekcje: " + ", ".join(sorted(allowed)))
+            result = SelectedAnalysis(ticker=symbol)
+            if "products" in sections:
+                result.products = analyze_company_products(symbol, fast=fast)
+            filing = result.products.filing if result.products else None
+            if "competitors" in sections:
+                result.competitors = _relations(symbol, "competitors", include_inferred, filing=filing)
+                filing = result.competitors.filing
+            if "dependencies" in sections:
+                result.dependencies = _relations(symbol, "dependencies", filing=filing)
+            if "news" in sections:
+                result.news = analyze_company_news(symbol)
+            if "market" in sections:
+                result.market = fetch_stock_data(symbol)
+            return result
+        return company_report_workflow.invoke({"ticker": ticker, "fast": fast})["report"]
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except (MarketDataError, LocalModelResponseError) as exc:

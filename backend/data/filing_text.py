@@ -145,7 +145,7 @@ def _positioned_line(element: etree._Element) -> PositionedLine | None:
     return None
 
 
-def _product_rows(tree: etree._Element) -> dict[etree._Element, TextBlock]:
+def _product_rows(tree: etree._Element, max_chars: int) -> dict[etree._Element, TextBlock]:
     """Keep row boundaries only for tables with an explicit product column."""
     rows = {}
     for table in tree.iter("table"):
@@ -169,12 +169,12 @@ def _product_rows(tree: etree._Element) -> dict[etree._Element, TextBlock]:
             if not any(re.search(r"[a-zA-Z]{3}", v) for i, v in enumerate(values) if i != column):
                 continue
             text = " ".join(v for v in values if v)
-            if len(text) <= PASSAGE_CHARS:
+            if len(text) <= max_chars:
                 rows[row] = TextBlock(text, False, table_label=name)
     return rows
 
 
-def _visible_blocks(document: bytes) -> list[TextBlock]:
+def _visible_blocks(document: bytes, max_chars: int) -> list[TextBlock]:
     try:
         document.decode("utf-8")
         encoding = "utf-8"
@@ -220,7 +220,7 @@ def _visible_blocks(document: bytes) -> list[TextBlock]:
         parts.clear()
         has_plain_text = False
 
-    rows = _product_rows(tree)
+    rows = _product_rows(tree, max_chars)
     walker = etree.iterwalk(tree, events=("start", "end"))
     for event, element in walker:
         if element.tag in BLOCK_ELEMENTS:
@@ -301,7 +301,7 @@ def _list_label(block: TextBlock) -> tuple[str | None, int]:
     return label, match.end()
 
 
-def _passages(blocks: list[TextBlock], section: str) -> list[FilingPassage]:
+def _passages(blocks: list[TextBlock], section: str, max_chars: int) -> list[FilingPassage]:
     passages = []
     parts: list[str] = []
     sentences: list[str | None] = []
@@ -322,7 +322,7 @@ def _passages(blocks: list[TextBlock], section: str) -> list[FilingPassage]:
 
     def append(text: str, complete: bool) -> None:
         nonlocal size
-        if size + len(text) + bool(parts) > PASSAGE_CHARS:
+        if size + len(text) + bool(parts) > max_chars:
             flush()
         size += len(text) + bool(parts)
         parts.append(text)
@@ -342,7 +342,7 @@ def _passages(blocks: list[TextBlock], section: str) -> list[FilingPassage]:
         label, prefix_end = _list_label(block)
         if label and (_product_priority(section) or OFFER_HEADING.search(section)):
             flush()
-        if block.list_item and len(block.text) <= PASSAGE_CHARS and not SENTENCE_END.search(block.text):
+        if block.list_item and len(block.text) <= max_chars and not SENTENCE_END.search(block.text):
             # A complete bullet may end with a semicolon, "and", or no punctuation.
             if not label and 2 <= len(LIST_MARKER.sub("", block.text)) <= 80 and _product_priority(section):
                 label = LIST_MARKER.sub("", block.text).rstrip(";,")
@@ -355,8 +355,8 @@ def _passages(blocks: list[TextBlock], section: str) -> list[FilingPassage]:
         if prefix_end:
             block_sentences[0] = block.text[:prefix_end] + block_sentences[0]
         for index, sentence in enumerate(block_sentences):
-            if len(sentence) > PASSAGE_CHARS:
-                for part in wrap(sentence, width=PASSAGE_CHARS, break_on_hyphens=False):
+            if len(sentence) > max_chars:
+                for part in wrap(sentence, width=max_chars, break_on_hyphens=False):
                     append(part, False)
                 continue
             complete = bool(SENTENCE_END.search(sentence))
@@ -393,18 +393,24 @@ def _supplements(blocks: list[TextBlock]) -> list[TextBlock]:
     return selected
 
 
-def filing_passages(document: bytes, form: str) -> list[FilingPassage]:
-    """Build the searchable corpus before applying the model input budget."""
-    if form not in SECTION_HEADINGS:
-        return []
+def filing_blocks(document: bytes, max_chars: int = PASSAGE_CHARS) -> list[TextBlock]:
     try:
-        visible = _visible_blocks(document)
-        blocks = _business_blocks(visible, form)
+        return _visible_blocks(document, max_chars)
     except etree.ParserError:
         return []
 
+
+def filing_passages(document: bytes, form: str, *, max_chars: int = PASSAGE_CHARS) -> list[FilingPassage]:
+    return passages_from_blocks(filing_blocks(document, max_chars), form, max_chars)
+
+
+def passages_from_blocks(visible: list[TextBlock], form: str, max_chars: int = PASSAGE_CHARS) -> list[FilingPassage]:
+    """Build a view of the same document without parsing the HTML again."""
+    if form not in SECTION_HEADINGS:
+        return []
+    blocks = _business_blocks(visible, form)
     section = "Information on the Company" if form == "20-F" else "Business"
-    passages = _passages(blocks, section)
+    passages = _passages(blocks, section, max_chars)
     business_line_text = " ".join(
         passage.text for passage in passages if BUSINESS_LINE_OVERVIEW.fullmatch(passage.section)
     )
@@ -421,7 +427,7 @@ def filing_passages(document: bytes, form: str) -> list[FilingPassage]:
         ]
     if form not in PROSPECTUS_FORMS:
         seen = {p.text for p in passages}
-        for extra in _passages(_supplements(visible), section):
+        for extra in _passages(_supplements(visible), section, max_chars):
             if extra.text not in seen:
                 passages.append(replace(extra, id=f"p{len(passages) + 1}"))
                 seen.add(extra.text)
